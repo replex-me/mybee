@@ -2,6 +2,7 @@ import { createCalendarCapabilities } from "./calendar.mjs";
 import { createDigestCapabilities } from "./digest.mjs";
 import { createFileCapabilities } from "./files.mjs";
 import { createMailCapabilities } from "./mail.mjs";
+import { createMemoryContextCapabilities } from "./memory-context.mjs";
 import { createSystemCapabilities } from "./system-ops.mjs";
 import { createWebCapabilities } from "./web-watch.mjs";
 
@@ -18,6 +19,7 @@ export function buildCapabilityRegistry(opts = {}) {
     ...createMailCapabilities(),
     ...createDigestCapabilities(),
     ...createCalendarCapabilities(),
+    ...createMemoryContextCapabilities(),
   ];
   const map = new Map();
   for (const cap of all) {

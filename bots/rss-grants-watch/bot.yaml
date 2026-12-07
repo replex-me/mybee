@@ -8,6 +8,7 @@ cli:
   fallback: claude
 trigger:
   cron: "30 7 * * *"
+  filter: ./filter.mjs
   allowed_domains:
     - "www.k-startup.go.kr"
     - "www.mss.go.kr"
@@ -21,6 +22,10 @@ memory:
   inject_top_k: 6
 capabilities:
   - name: web.fetch_feed
+    level: L0
+  - name: memory.recall
+    level: L0
+  - name: context.recent_activity
     level: L0
   - name: digest.add_item
     level: L1

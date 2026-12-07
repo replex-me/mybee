@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import path from "node:path";
 import { normalizeSingleEmail } from "./capabilities/mail.mjs";
+import { recordAudit } from "./db.mjs";
 import { rememberTrustedDomains } from "./risk.mjs";
 
 export const LEVELS = Object.freeze(["L0", "L1", "L2", "L3"]);
@@ -253,4 +254,112 @@ function safeJson(raw, fallback) {
   } catch {
     return fallback;
   }
+}
+
+/**
+ * List active (enabled) L1 promoted trust rules for governance review.
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {{ includeDisabled?: boolean }} [opts]
+ */
+export function listPolicyRules(db, opts = {}) {
+  const where = opts.includeDisabled ? "" : "WHERE enabled = 1";
+  const rows = db
+    .prepare(
+      `SELECT id, bot_id, capability, level, match_condition_json, promoted_from_ticket_id, enabled, created_at, expires_at
+       FROM policy_rules ${where} ORDER BY created_at DESC LIMIT 100`,
+    )
+    .all();
+  return rows.map((r) => ({
+    id: r.id,
+    botId: r.bot_id,
+    capability: r.capability,
+    level: r.level,
+    condition: safeJson(r.match_condition_json, {}),
+    promotedFromTicketId: r.promoted_from_ticket_id,
+    enabled: Boolean(r.enabled),
+    createdAt: r.created_at,
+    expiresAt: r.expires_at,
+  }));
+}
+
+/**
+ * Revoke (disable) a previously promoted L1 trust rule immediately with audit logging.
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {string} ruleId
+ * @param {string} [actor]
+ */
+export function revokePolicyRule(db, ruleId, actor = "human") {
+  const existing = db.prepare(`SELECT * FROM policy_rules WHERE id = ?`).get(ruleId);
+  if (!existing) throw policyErr(404, `Policy rule not found: ${ruleId}`);
+  if (!existing.enabled) throw policyErr(409, `Policy rule ${ruleId} is already revoked.`);
+  const upd = db.prepare(`UPDATE policy_rules SET enabled = 0 WHERE id = ? AND enabled = 1`).run(ruleId);
+  if (upd.changes !== 1) throw policyErr(409, `Concurrent modification prevented revoking rule ${ruleId}`);
+  recordAudit(db, actor, "POLICY_RULE_REVOKED", ruleId, {
+    botId: existing.bot_id,
+    capability: existing.capability,
+  });
+  return {
+    id: existing.id,
+    botId: existing.bot_id,
+    capability: existing.capability,
+    enabled: false,
+    condition: safeJson(existing.match_condition_json, {}),
+  };
+}
+
+/**
+ * Adjust a bot's per-capability policy level (`L0`..`L3`) strictly monotonically:
+ * refuses unlocking L3 capabilities or downgrading below `capabilityMeta.defaultLevel`,
+ * and refuses adding capabilities that were not declared on the bot (fail-closed allowlist).
+ *
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {{ botId: string, capability: string, level: string, registry: Map<string, object>, actor?: string }} params
+ */
+export function updateBotCapabilityLevel(db, { botId, capability, level, registry, actor = "human" }) {
+  const targetLevel = String(level || "").toUpperCase();
+  if (!LEVELS.includes(targetLevel)) {
+    throw policyErr(400, `Invalid policy level '${level}' (expected L0..L3).`);
+  }
+  const capMeta = registry.get(capability);
+  if (!capMeta) {
+    throw policyErr(404, `Unknown capability: ${capability}`);
+  }
+  if (capMeta.defaultLevel === "L3" || capMeta.hardLocked) {
+    throw policyErr(403, `Capability '${capability}' is hard-locked (L3) and cannot be modified.`);
+  }
+  if (LEVELS.indexOf(targetLevel) < LEVELS.indexOf(capMeta.defaultLevel)) {
+    throw policyErr(
+      403,
+      `Cannot weaken '${capability}' below default policy ${capMeta.defaultLevel} (requested ${targetLevel}). Use narrow L1 trust rules instead.`,
+    );
+  }
+
+  const botRow = db.prepare(`SELECT id, config_json FROM bots WHERE id = ?`).get(botId);
+  if (!botRow) throw policyErr(404, `Bot not found: ${botId}`);
+  const cfg = safeJson(botRow.config_json, {});
+  const capLevels = cfg.capabilityLevels || {};
+  if (!Object.hasOwn(capLevels, capability)) {
+    throw policyErr(403, `Capability '${capability}' is not in bot '${botId}' allowlist.`);
+  }
+  const prevLevel = capLevels[capability];
+  capLevels[capability] = targetLevel;
+  cfg.capabilityLevels = capLevels;
+
+  db.prepare(`UPDATE bots SET config_json = ?, updated_at = ? WHERE id = ?`).run(
+    JSON.stringify(cfg),
+    new Date().toISOString(),
+    botId,
+  );
+  recordAudit(db, actor, "BOT_CAPABILITY_LEVEL_UPDATED", botId, {
+    capability,
+    prevLevel,
+    nextLevel: targetLevel,
+  });
+  return { botId, capability, prevLevel, level: targetLevel };
+}
+
+function policyErr(statusCode, message) {
+  const err = new Error(message);
+  err.statusCode = statusCode;
+  return err;
 }

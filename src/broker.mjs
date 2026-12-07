@@ -45,10 +45,10 @@ export class CapabilityBroker {
 
   /**
    * Mint an ephemeral run-scoped Bearer token for `/broker/mcp` (stored keyed only by SHA-256 digest).
-   * @param {{ runId: string, bot: object, dryRun?: boolean }} params
+   * @param {{ runId: string, bot: object, dryRun?: boolean, recalledMemories?: Array<object> }} params
    * @returns {string}
    */
-  openRunSession({ runId, bot, dryRun = false }) {
+  openRunSession({ runId, bot, dryRun = false, recalledMemories = [] }) {
     const token = crypto.randomBytes(24).toString("hex");
     const tokenDigest = sha256Hex(token);
     this.activeSessions.set(tokenDigest, {
@@ -61,9 +61,33 @@ export class CapabilityBroker {
       toolCalls: 0,
       maxTools: Math.max(1, bot.maxToolCalls || 8),
       taintedSources: [],
+      recalledMemories: compactMemoryRefs(recalledMemories),
       previewActions: [],
     });
     return token;
+  }
+
+  /**
+   * Merge newly recalled memories (from mid-turn `memory.recall`) into the session,
+   * persist them on `runs.recalled_memory_ids_json`, and record usage attribution.
+   * @param {object} sess
+   * @param {Array<object>} items
+   */
+  recordRecalledMemories(sess, items) {
+    if (!sess || !Array.isArray(items) || items.length === 0) return;
+    const seen = new Set(sess.recalledMemories.map((m) => m.id));
+    const newlyAdded = [];
+    for (const item of items) {
+      if (!item?.id || seen.has(item.id)) continue;
+      seen.add(item.id);
+      newlyAdded.push(item);
+    }
+    if (newlyAdded.length === 0) return;
+    sess.recalledMemories = [...sess.recalledMemories, ...compactMemoryRefs(newlyAdded)].slice(0, 20);
+    this.db
+      .prepare(`UPDATE runs SET recalled_memory_ids_json = ? WHERE id = ?`)
+      .run(JSON.stringify(sess.recalledMemories), sess.runId);
+    this.gma.recordUsage(newlyAdded, { runId: sess.runId, botId: sess.bot?.id || "" });
   }
 
   /**
@@ -364,6 +388,7 @@ export class CapabilityBroker {
         rawPayload: input,
         riskSignals,
         evidenceRefs: sess.taintedSources.slice(-4),
+        recalledMemories: sess.recalledMemories,
       });
       sess.halted = true;
       this._recordStep(stepId, sess.runId, seq, capName, "L2", "waiting_approval", input, { ticketId: ticket.id }, false, now);
@@ -397,7 +422,7 @@ export class CapabilityBroker {
     }
 
     // Execute L0 or L1 directly
-    const execCtx = this._buildExecCtx(sess.runId, sess.bot.id);
+    const execCtx = this._buildExecCtx(sess.runId, sess.bot.id, sess);
     const result = await cap.execute(input, execCtx);
     const isTainted = Boolean(cap.untrustedOutput);
     if (isTainted) {
@@ -638,9 +663,11 @@ export class CapabilityBroker {
           .run(new Date().toISOString(), execOut.summary, row.run_id);
       }
 
-      // Record GMA preference feedback if payload was inline-edited
+      // Record GMA preference feedback if payload was inline-edited & ground usage outcomes
       const ticketObj = this.getTicket(ticketId);
-      if (row.edited_payload_json && row.edited_payload_json !== row.raw_payload_json) {
+      const wasEdited = Boolean(row.edited_payload_json && row.edited_payload_json !== row.raw_payload_json);
+      this.gma.updateRunUsageOutcome(row.run_id, wasEdited ? "edited_approve" : "approved");
+      if (wasEdited) {
         this.gma.recordTicketFeedback({
           ticket: ticketObj,
           outcome: "edited_approve",
@@ -711,6 +738,7 @@ export class CapabilityBroker {
     this.db
       .prepare(`UPDATE runs SET status = 'completed', finished_at = ?, summary = ? WHERE id = ? AND status = 'waiting_approval'`)
       .run(now, `결재 거절됨: ${opts.reason || ticket.title}`, ticket.runId);
+    this.gma.updateRunUsageOutcome(ticket.runId, "rejected");
     const mem = this.gma.recordTicketFeedback({
       ticket,
       outcome: "rejected",
@@ -782,6 +810,7 @@ export class CapabilityBroker {
       effectivePayload: editedPayload || rawPayload,
       riskSignals: JSON.parse(r.risk_signals_json || "[]"),
       evidenceRefs: JSON.parse(r.evidence_refs_json || "[]"),
+      recalledMemories: safeParseJson(r.recalled_memory_ids_json, []),
       suggestedPromotion: inferSuggestedCondition(r.capability, rawPayload),
       status: r.status,
       version: r.version || 1,
@@ -815,7 +844,7 @@ export class CapabilityBroker {
     this.countdownTimers.clear();
   }
 
-  _createTicket({ runId, botId, capability, title, summary, rawPayload, riskSignals, evidenceRefs }) {
+  _createTicket({ runId, botId, capability, title, summary, rawPayload, riskSignals, evidenceRefs, recalledMemories = [] }) {
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
     const rawJson = JSON.stringify(rawPayload);
@@ -823,8 +852,8 @@ export class CapabilityBroker {
     this.db
       .prepare(
         `INSERT INTO action_tickets
-          (id, run_id, bot_id, capability, title, summary, raw_payload_json, payload_hash, version, risk_signals_json, evidence_refs_json, status, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 'pending', ?)`,
+          (id, run_id, bot_id, capability, title, summary, raw_payload_json, payload_hash, version, risk_signals_json, evidence_refs_json, recalled_memory_ids_json, status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, 'pending', ?)`,
       )
       .run(
         id,
@@ -837,6 +866,7 @@ export class CapabilityBroker {
         payloadHash,
         JSON.stringify(riskSignals || []),
         JSON.stringify(evidenceRefs || []),
+        JSON.stringify(compactMemoryRefs(recalledMemories)),
         now,
       );
     return this.getTicket(id);
@@ -857,7 +887,7 @@ export class CapabilityBroker {
     return { usedRuns: row?.cli_runs || 0, maxRuns: maxRuns || 24 };
   }
 
-  _buildExecCtx(runId, botId) {
+  _buildExecCtx(runId, botId, sess = null) {
     return {
       db: this.db,
       cfg: this.cfg,
@@ -865,9 +895,32 @@ export class CapabilityBroker {
       gma: this.gma,
       runId,
       botId,
+      bot: sess?.bot || null,
+      onMemoriesRecalled: sess ? (items) => this.recordRecalledMemories(sess, items) : null,
       ...this.extraCtx,
     };
   }
+}
+
+function compactMemoryRefs(items) {
+  if (!Array.isArray(items)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const m of items) {
+    if (!m?.id || seen.has(m.id)) continue;
+    seen.add(m.id);
+    out.push({
+      id: m.id,
+      kind: m.kind || "rule",
+      scope: m.scope || "global",
+      origin: m.origin || "local",
+      condition: m.condition || "",
+      text: String(m.text || "").slice(0, 300),
+      matchReason: m.matchReason || "",
+    });
+    if (out.length >= 20) break;
+  }
+  return out;
 }
 
 function buildTicketSummary(capName, input) {

@@ -11,8 +11,11 @@ const state = {
   overview: null,
   inbox: [],
   digest: { digests: [], activity: [], runs: [] },
-  botsData: { bots: [], capabilities: [] },
+  botsData: { bots: [], capabilities: [], policyRules: [] },
   memories: [],
+  memoryFilter: { query: "", scope: "", state: "active", mode: "recall" },
+  memoryConflicts: [],
+  memoryRemoteStatus: "disabled",
   focusedIdx: 0,
   focusedTicketId: null,
   editedDrafts: new Map(), // ticketId -> payload copy
@@ -32,6 +35,7 @@ const els = {
   quietDot: document.getElementById("quietDot"),
   badgeInbox: document.getElementById("badgeInbox"),
   badgeUndo: document.getElementById("badgeUndo"),
+  badgeMemory: document.getElementById("badgeMemory"),
   logoutBtn: document.getElementById("logoutBtn"),
   loginModal: document.getElementById("loginModal"),
   loginForm: document.getElementById("loginForm"),
@@ -113,6 +117,17 @@ function isUserEditingInMain() {
   return active.tagName === "INPUT" || active.tagName === "TEXTAREA" || active.tagName === "SELECT";
 }
 
+async function fetchMemoriesFiltered() {
+  const f = state.memoryFilter;
+  const params = new URLSearchParams();
+  if (f.query) params.set("query", f.query);
+  if (f.scope) params.set("scope", f.scope);
+  if (f.state) params.set("state", f.state);
+  const useRecall = f.mode === "recall" && (f.state === "active" || f.state === "");
+  params.set("mode", useRecall ? "recall" : "list");
+  return api(`/api/memory?${params.toString()}`);
+}
+
 async function refreshAll(forceRender = false) {
   const seq = ++state.refreshSeq;
   const [ov, inboxRes, digestRes, botsRes, memRes] = await Promise.all([
@@ -120,7 +135,7 @@ async function refreshAll(forceRender = false) {
     api("/api/inbox"),
     api("/api/digest"),
     api("/api/bots"),
-    api("/api/memory"),
+    fetchMemoriesFiltered(),
   ]);
   if (seq !== state.refreshSeq) return;
   state.overview = ov;
@@ -128,6 +143,8 @@ async function refreshAll(forceRender = false) {
   state.digest = digestRes;
   state.botsData = botsRes;
   state.memories = memRes.memories || [];
+  state.memoryConflicts = memRes.conflicts || [];
+  state.memoryRemoteStatus = memRes.remoteStatus || "disabled";
 
   // Reconcile focus cleanly
   if (state.inbox.length === 0) {
@@ -163,6 +180,12 @@ function updateChrome() {
   const undoCnt = ov.counts.undoAvailable || 0;
   els.badgeUndo.hidden = undoCnt === 0;
   els.badgeUndo.textContent = String(undoCnt);
+
+  if (els.badgeMemory) {
+    const candCnt = ov.counts.memoriesCandidate || 0;
+    els.badgeMemory.hidden = candCnt === 0;
+    els.badgeMemory.textContent = String(candCnt);
+  }
 
   // Sync Command Palette bot selector
   const prevBot = els.cmdBotSelect.value;
@@ -235,20 +258,21 @@ function renderInbox() {
     // Layer 2: Truthful Broker Payload + Edit-in-Place Widget
     const layer2 = el("div", { class: "card-layer" }, [buildPayloadWidget(ticket, draft, isCountdown)]);
 
-    // Layer 3: Evidence Drawer + Trust Calibration + Actions
+    // Layer 3: Truthful Evidence Drawer + Trust Calibration + Actions
     const evidenceLines = (ticket.evidenceRefs || []).map(
       (ev) => `[비신뢰 외부 입력: ${ev.capability}]\n${ev.excerpt || ""}`,
     );
-    const matchingRules = state.memories
-      .filter((m) => m.scope === `bot:${ticket.botId}` || m.scope === "global")
-      .slice(0, 4)
-      .map((m) => `• (${m.kind}) ${m.text}`);
+    const matchingRules = (ticket.recalledMemories || []).map(
+      (m) => `• (${m.kind}${m.origin === "gma-hub" ? ", gma-hub" : ""}${m.matchReason ? `, ${m.matchReason}` : ""}) ${m.text}`,
+    );
 
     const drawerText = [
       `실행 원문(Raw Payload):\n${JSON.stringify(ticket.rawPayload, null, 2)}`,
       ticket.editedPayload ? `\n수정 적용 본문(Effective Payload):\n${JSON.stringify(ticket.effectivePayload, null, 2)}` : "",
       evidenceLines.length ? `\n참고한 외부 입력:\n${evidenceLines.join("\n---\n")}` : "",
-      matchingRules.length ? `\n적용된 GMA 기억:\n${matchingRules.join("\n")}` : "",
+      matchingRules.length
+        ? `\n이 실행에서 실제 회상·적용된 GMA 기억 (${matchingRules.length}건):\n${matchingRules.join("\n")}`
+        : "\n이 실행에서 회상·적용된 GMA 기억: 없음",
     ]
       .filter(Boolean)
       .join("\n");
@@ -415,6 +439,37 @@ function buildPayloadWidget(ticket, draft, disabled) {
     ]);
   }
 
+  if (ticket.capability === "files.delete") {
+    return el("div", { class: "danger-preview-box" }, [
+      el("p", { class: "danger-title", text: "주의: workspace 내 파일을 영구 삭제합니다 (Undo 복구 불가)" }),
+      el("div", { class: "kv-grid" }, [
+        el("div", { class: "kv-key", text: "삭제 경로" }),
+        el("div", { class: "mono-path", text: String(draft.path || "") }),
+      ]),
+      renderExtraPayloadFields(draft, ["path"]),
+    ]);
+  }
+
+  if (ticket.capability === "system.restart_service") {
+    return el("div", { class: "payload-editor" }, [
+      el("div", { class: "kv-grid" }, [
+        el("div", { class: "kv-key", text: "대상 서비스" }),
+        el("div", { class: "mono-path", text: String(draft.service || "") }),
+      ]),
+      el("label", { class: "field" }, [
+        el("span", { text: "재시작 사유" }),
+        el("input", {
+          type: "text",
+          value: draft.reason || "",
+          disabled,
+          "data-edit-focus": ticket.id,
+          onInput: (e) => { draft.reason = e.target.value; },
+        }),
+      ]),
+      renderExtraPayloadFields(draft, ["service", "reason"]),
+    ]);
+  }
+
   const rows = Object.entries(draft).map(([k, v]) => [
     el("div", { class: "kv-key", text: k }),
     el("div", { class: "kv-val", text: typeof v === "string" ? v : JSON.stringify(v) }),
@@ -504,6 +559,9 @@ function renderDigestAndActivity() {
 }
 
 function renderBotsAndTrust() {
+  const capMetaByName = new Map((state.botsData.capabilities || []).map((c) => [c.name, c]));
+  const LEVEL_ORDER = ["L0", "L1", "L2", "L3"];
+
   // 1. Auto-detected CLIs
   els.main.appendChild(el("h2", { class: "section-title", text: "감지된 로컬 AI CLI (구독/로컬 재사용 · API 키 미노출)" }));
   const strip = el("div", { class: "cli-strip" });
@@ -517,14 +575,31 @@ function renderBotsAndTrust() {
   }
   els.main.appendChild(strip);
 
-  // 2. Bots Grid
-  els.main.appendChild(el("h2", { class: "section-title mt-md", text: "등록된 봇 · 권한 매트릭스 · 예산 통제" }));
+  // 2. Bots Grid with Trust Matrix Controls
+  els.main.appendChild(el("h2", { class: "section-title mt-md", text: "등록된 봇 · 권한 매트릭스 (기본 수준 이상으로만 강화 가능) · 예산 통제" }));
   const grid = el("div", { class: "grid-2" });
   for (const b of state.botsData.bots || []) {
     const pct = Math.min(100, Math.round(((b.todayUsage?.cliRuns || 0) / Math.max(1, b.dailyRunCap)) * 100));
-    const capBadges = Object.entries(b.config?.capabilityLevels || {}).map(([name, lvl]) => {
+    const capWidgets = Object.entries(b.config?.capabilityLevels || {}).map(([name, lvl]) => {
+      const meta = capMetaByName.get(name);
+      const minLvl = meta?.defaultLevel || "L0";
+      const minIdx = Math.max(0, LEVEL_ORDER.indexOf(minLvl));
+      if (meta?.hardLocked || minLvl === "L3") {
+        return el("span", { class: "badge badge-red", title: "L3 영구 차단(변경 불가)", text: `${name}:L3 잠금` });
+      }
       const cls = lvl === "L3" ? "badge badge-red" : lvl === "L2" ? "badge badge-amber" : lvl === "L1" ? "badge badge-blue" : "badge badge-muted";
-      return el("span", { class: cls, text: `${name}:${lvl}` });
+      const sel = el(
+        "select",
+        {
+          title: `${name} 정책 수준 조정 (기본 ${minLvl} 이상)`,
+          onChange: (e) => handleUpdateBotCapLevel(b.id, name, e.target.value),
+        },
+        LEVEL_ORDER.slice(minIdx).map((lv) =>
+          el("option", { value: lv, text: lv, ...(lv === lvl ? { selected: "selected" } : {}) }),
+        ),
+      );
+      sel.value = lvl;
+      return el("span", { class: `cap-select-chip ${cls}` }, [el("span", { text: `${name}:` }), sel]);
     });
 
     grid.appendChild(
@@ -541,7 +616,7 @@ function renderBotsAndTrust() {
         ]),
         el("p", { class: "muted", text: b.role }),
         b.prerequisite && !b.enabled ? el("p", { class: "muted fs-12", text: `준비 조건: ${b.prerequisite}` }) : null,
-        el("div", { class: "pill-row" }, capBadges),
+        el("div", { class: "cap-grid" }, capWidgets),
         el("div", {}, [
           el("div", { class: "card-head" }, [
             el("span", { class: "muted", text: `오늘 CLI 호출 ${b.todayUsage?.cliRuns || 0}/${b.dailyRunCap}` }),
@@ -574,9 +649,106 @@ function renderBotsAndTrust() {
     );
   }
   els.main.appendChild(grid);
+
+  // 3. Promoted L1 Trust Rules Governance
+  const rules = state.botsData.policyRules || [];
+  els.main.appendChild(el("h2", { class: "section-title mt-md", text: `승격된 L1 신뢰 규칙 (${rules.length}건)` }));
+  if (rules.length === 0) {
+    els.main.appendChild(el("div", { class: "card muted", text: "아직 승격된 L1 자동 신뢰 규칙이 없습니다. L2 결재 카드에서 같은 조건 자동 처리 체크 시 여기에 표시됩니다." }));
+  } else {
+    for (const r of rules) {
+      els.main.appendChild(
+        el("div", { class: "card" }, [
+          el("div", { class: "card-head" }, [
+            el("div", { class: "pill-row" }, [
+              el("span", { class: "badge badge-blue", text: r.level }),
+              el("strong", { class: "fs-13", text: `${r.botId} · ${r.capability}` }),
+              el("span", { class: "badge badge-muted", text: JSON.stringify(r.condition) }),
+            ]),
+            el("button", {
+              class: "btn btn-sm btn-danger",
+              text: "규칙 회수",
+              onClick: (e) => runWithBusyBtn(e.currentTarget, () => handleRevokePolicyRule(r.id)),
+            }),
+          ]),
+          el("p", { class: "muted fs-12 mt-xs", text: `생성 ${formatTime(r.createdAt)}${r.expiresAt ? ` · 만료 ${r.expiresAt.slice(0, 10)}` : ""}` }),
+        ]),
+      );
+    }
+  }
 }
 
 function renderMemory() {
+  const f = state.memoryFilter;
+  const candCount = state.overview?.counts?.memoriesCandidate || 0;
+
+  // 1. Search & State Filter Bar
+  const searchBar = el(
+    "form",
+    {
+      class: "card stack",
+      onSubmit: async (e) => {
+        e.preventDefault();
+        f.query = e.target.memQuery.value.trim();
+        f.scope = e.target.memSearchScope.value.trim();
+        await reloadMemoryOnly();
+      },
+    },
+    [
+      el("div", { class: "card-head" }, [
+        el("h2", { class: "section-title m-0", text: "GMA 맥락 기억 탐색 (FTS5 + 그래프 연관 + gma-hub)" }),
+        el("span", {
+          class: state.memoryRemoteStatus === "ok" ? "badge badge-blue" : state.memoryRemoteStatus === "degraded" ? "badge badge-amber" : "badge badge-muted",
+          text: state.memoryRemoteStatus === "ok" ? "gma-hub 연동" : state.memoryRemoteStatus === "degraded" ? "gma-hub 오프라인(로컬)" : "로컬 전용",
+        }),
+      ]),
+      el("div", { class: "filter-bar" }, [
+        el("button", {
+          type: "button",
+          class: `btn btn-sm ${f.state === "active" ? "btn-primary" : ""}`,
+          text: "활성 기준",
+          onClick: async () => { f.state = "active"; f.mode = "recall"; await reloadMemoryOnly(); },
+        }),
+        el("button", {
+          type: "button",
+          class: `btn btn-sm ${f.state === "candidate" ? "btn-amber" : ""}`,
+          text: `봇 제안 후보 (${candCount})`,
+          onClick: async () => { f.state = "candidate"; f.mode = "list"; await reloadMemoryOnly(); },
+        }),
+        el("button", {
+          type: "button",
+          class: `btn btn-sm ${f.state === "all" ? "btn-primary" : ""}`,
+          text: "정정·철회 포함 전체",
+          onClick: async () => { f.state = "all"; f.mode = "list"; await reloadMemoryOnly(); },
+        }),
+      ]),
+      el("div", { class: "row-gap" }, [
+        el("label", { class: "field flex-1" }, [
+          el("span", { text: "상황·키워드 검색" }),
+          el("input", { type: "text", name: "memQuery", value: f.query, placeholder: "예: 계약, 금액, 도메인, 세금..." }),
+        ]),
+        el("label", { class: "field" }, [
+          el("span", { text: "범위 필터" }),
+          el("input", { type: "text", name: "memSearchScope", value: f.scope, placeholder: "전체 또는 bot:mail-sentry" }),
+        ]),
+        el("button", { type: "submit", class: "btn btn-primary", text: "검색" }),
+      ]),
+    ],
+  );
+  els.main.appendChild(searchBar);
+
+  if (state.memoryConflicts.length > 0) {
+    els.main.appendChild(
+      el("div", { class: "conflict-banner" }, [
+        el("strong", { text: `상충 규칙 감지 (${state.memoryConflicts.length}건): ` }),
+        el("span", {
+          text: state.memoryConflicts.map((c) => `"${c.aText}" <-> "${c.bText}"`).join(" / "),
+        }),
+      ]),
+    );
+  }
+
+  // 2. Add New Rule Form
   const form = el(
     "form",
     {
@@ -607,7 +779,7 @@ function renderMemory() {
       el("div", { class: "row-gap" }, [
         el("label", { class: "field flex-1" }, [
           el("span", { text: "적용 범위 (예: global 또는 bot:mail-sentry)" }),
-          el("input", { type: "text", name: "memScope", value: "bot:mail-sentry" }),
+          el("input", { type: "text", name: "memScope", value: f.scope || "global" }),
         ]),
         el("label", { class: "field" }, [
           el("span", { text: "종류" }),
@@ -631,22 +803,58 @@ function renderMemory() {
   );
   els.main.appendChild(form);
 
-  els.main.appendChild(el("h2", { class: "section-title mt-sm", text: `활성 GMA 기억 (${state.memories.length}건)` }));
+  // 3. Memory List
+  els.main.appendChild(el("h2", { class: "section-title mt-sm", text: `GMA 기억 (${state.memories.length}건)` }));
+  if (state.memories.length === 0) {
+    els.main.appendChild(el("div", { class: "card muted", text: "조건에 맞는 GMA 기억이 없습니다." }));
+    return;
+  }
+
   for (const m of state.memories) {
+    const isCandidate = m.state === "candidate";
+    const isInactive = m.state === "superseded" || m.state === "withdrawn";
+    const isRemoteOnly = m.origin === "gma-hub" || String(m.id).startsWith("remote:");
+    const us = m.usageStats || { injected: 0, approved: 0, edited: 0, rejected: 0 };
+
+    const actionBtns = [];
+    if (isCandidate) {
+      actionBtns.push(
+        el("button", { class: "btn btn-sm btn-primary", text: "채택(승격)", onClick: () => openAdoptCandidateDialog(m) }),
+        el("button", { class: "btn btn-sm btn-danger", text: "반려", onClick: () => handleRejectCandidate(m.id) }),
+      );
+    } else if (!isInactive && !isRemoteOnly) {
+      actionBtns.push(
+        el("button", { class: "btn btn-sm", text: "보완(정정)", onClick: () => openCorrectMemoryDialog(m) }),
+        el("button", { class: "btn btn-sm btn-danger", text: "철회", onClick: () => handleWithdrawMemory(m.id) }),
+      );
+    }
+
+    const metaParts = [
+      `출처: ${m.origin === "gma-hub" ? "gma-hub" : m.provenance || "human"}`,
+      `참조 ${us.injected}회 (승인 ${us.approved} · 수정 ${us.edited} · 거절 ${us.rejected})`,
+    ];
+    if (m.matchReason) metaParts.push(`일치: ${m.matchReason}`);
+    if (m.supersedesId) metaParts.push(`정정 이전 ID: ${String(m.supersedesId).slice(0, 8)}…`);
+    if (m.links?.length) metaParts.push(`연결 ${m.links.length}건`);
+
     els.main.appendChild(
       el("div", { class: "card" }, [
         el("div", { class: "card-head" }, [
           el("div", { class: "pill-row" }, [
-            el("span", { class: m.kind === "counterexample" ? "badge badge-red" : "badge badge-blue", text: m.kind }),
+            el("span", {
+              class: m.kind === "counterexample" ? "badge badge-red" : isCandidate ? "badge badge-amber" : "badge badge-blue",
+              text: m.kind,
+            }),
             el("span", { class: "badge badge-muted", text: m.scope }),
+            isCandidate ? el("span", { class: "badge badge-amber", text: "후보(미적용)" }) : null,
+            isInactive ? el("span", { class: "badge badge-muted", text: m.state }) : null,
+            isRemoteOnly ? el("span", { class: "badge badge-blue", text: "gma-hub 공유" }) : null,
             m.condition ? el("span", { class: "badge badge-muted", text: `조건: ${m.condition}` }) : null,
           ]),
-          el("div", { class: "btn-row" }, [
-            el("button", { class: "btn btn-sm", text: "보완(정정)", onClick: () => openCorrectMemoryDialog(m) }),
-            el("button", { class: "btn btn-sm btn-danger", text: "철회", onClick: () => handleWithdrawMemory(m.id) }),
-          ]),
+          el("div", { class: "btn-row" }, actionBtns),
         ]),
         el("p", { class: "mem-text", text: m.text }),
+        el("div", { class: "mem-meta-row", text: metaParts.join(" · ") }),
       ]),
     );
   }
@@ -769,6 +977,98 @@ async function handleWithdrawMemory(id) {
     await refreshAll(true);
   } catch (err) {
     showToast(`철회 오류: ${err.message}`);
+  }
+}
+
+async function reloadMemoryOnly() {
+  try {
+    const res = await fetchMemoriesFiltered();
+    state.memories = res.memories || [];
+    state.memoryConflicts = res.conflicts || [];
+    state.memoryRemoteStatus = res.remoteStatus || "disabled";
+    renderCurrentTab();
+  } catch (err) {
+    showToast(`기억 조회 오류: ${err.message}`);
+  }
+}
+
+function openAdoptCandidateDialog(mem) {
+  els.detailModalBody.replaceChildren(
+    el("div", { class: "modal-head" }, [
+      el("h2", { text: "봇 제안 기억 검토 후 채택" }),
+      el("button", { class: "btn btn-ghost btn-sm", text: "닫기", onClick: () => { els.detailModal.hidden = true; } }),
+    ]),
+    el("form", {
+      class: "stack",
+      onSubmit: async (e) => {
+        e.preventDefault();
+        try {
+          await api("/api/memory/adopt", {
+            method: "POST",
+            body: {
+              id: mem.id,
+              kind: e.target.kind.value,
+              condition: e.target.cond.value.trim(),
+              text: e.target.text.value.trim(),
+            },
+          });
+          els.detailModal.hidden = true;
+          showToast("후보를 인간 승인 GMA 기준으로 채택했습니다.");
+          state.memoryFilter.state = "active";
+          await refreshAll(true);
+        } catch (err) {
+          showToast(`채택 오류: ${err.message}`);
+        }
+      },
+    }, [
+      el("label", { class: "field" }, [
+        el("span", { text: "종류" }),
+        el("select", { name: "kind", value: mem.kind || "rule" }, [
+          el("option", { value: "rule", text: "rule (기준)" }),
+          el("option", { value: "preference", text: "preference (선호)" }),
+          el("option", { value: "counterexample", text: "counterexample (반례)" }),
+          el("option", { value: "observation", text: "observation (관찰)" }),
+        ]),
+      ]),
+      el("label", { class: "field" }, [el("span", { text: "적용 조건" }), el("input", { name: "cond", value: mem.condition || "" })]),
+      el("label", { class: "field" }, [el("span", { text: "확정 문장" }), el("textarea", { name: "text", rows: 3, value: mem.text })]),
+      el("div", { class: "modal-actions" }, [el("button", { type: "submit", class: "btn btn-primary", text: "기준으로 채택" })]),
+    ]),
+  );
+  els.detailModal.hidden = false;
+}
+
+async function handleRejectCandidate(id) {
+  try {
+    await api("/api/memory/reject-candidate", { method: "POST", body: { id, reason: "UI에서 반려" } });
+    showToast("후보 제안을 반려했습니다.");
+    await refreshAll(true);
+  } catch (err) {
+    showToast(`반려 오류: ${err.message}`);
+  }
+}
+
+async function handleUpdateBotCapLevel(botId, capability, level) {
+  try {
+    await api(`/api/bots/${encodeURIComponent(botId)}/capability-level`, {
+      method: "POST",
+      body: { capability, level },
+    });
+    showToast(`${botId} · ${capability} 정책을 ${level}로 조정했습니다.`);
+    await refreshAll(true);
+  } catch (err) {
+    showToast(`정책 변경 거부: ${err.message}`);
+    await refreshAll(true);
+  }
+}
+
+async function handleRevokePolicyRule(ruleId) {
+  try {
+    await api(`/api/policy/rules/${encodeURIComponent(ruleId)}`, { method: "DELETE" });
+    showToast("승격된 L1 신뢰 규칙을 회수했습니다.");
+    await refreshAll(true);
+  } catch (err) {
+    showToast(`회수 오류: ${err.message}`);
   }
 }
 

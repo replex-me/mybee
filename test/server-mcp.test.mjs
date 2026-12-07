@@ -143,7 +143,11 @@ test("HTTP auth, CSRF, Origin, strict CSP, Zero-XSS UI, Dry-Run, and Operator MC
       body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
     });
     const toolsJson = await mcpList.json();
-    assert.equal(toolsJson.result.tools.length, 7);
+    assert.equal(toolsJson.result.tools.length, 12);
+    for (const tool of toolsJson.result.tools) {
+      assert.equal(tool.inputSchema.type, "object");
+      assert.equal(tool.inputSchema.additionalProperties, false);
+    }
 
     const mcpCall = await fetch(`${base}/mcp`, {
       method: "POST",

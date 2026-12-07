@@ -10,7 +10,7 @@ import { openDatabase } from "./db.mjs";
 import { runDoctor } from "./doctor.mjs";
 import { GmaBridge } from "./gma-bridge.mjs";
 import { sendL2PushNotification } from "./notify.mjs";
-import { promoteTrustRule } from "./policy.mjs";
+import { listPolicyRules, promoteTrustRule, revokePolicyRule, updateBotCapabilityLevel } from "./policy.mjs";
 import { BotScheduler } from "./scheduler.mjs";
 import { BlindVault } from "./vault.mjs";
 import { CapabilityBroker } from "./broker.mjs";
@@ -93,6 +93,7 @@ export function createKernelApp(cfg, opts = {}) {
     brokerBaseUrlProvider,
     mockCliHandler: opts.mockCliHandler || null,
   });
+  broker.onContinueRun = (runId, ticket, execOut) => scheduler.continueAfterApproval(runId, ticket, execOut);
 
   const server = http.createServer((req, res) => {
     handleHttp(req, res).catch((err) => {
@@ -303,7 +304,21 @@ export function createKernelApp(cfg, opts = {}) {
       }
 
       if (req.method === "GET" && pathname === "/api/bots") {
-        return writeJson(res, 200, { ok: true, bots: listBots(db), capabilities: listCapabilitiesSummary(registry) });
+        return writeJson(res, 200, { ok: true, bots: listBots(db), capabilities: listCapabilitiesSummary(registry), policyRules: listPolicyRules(db) });
+      }
+
+      const botCapMatch = pathname.match(/^\/api\/bots\/([^/]+)\/capability-level$/);
+      if (req.method === "POST" && botCapMatch) {
+        const body = await readJsonObject(req);
+        const resCap = updateBotCapabilityLevel(db, {
+          botId: decodeParam(botCapMatch[1]),
+          capability: String(body.capability || ""),
+          level: String(body.level || ""),
+          registry,
+          actor: "ui",
+        });
+        emitEvent("bot.updated", resCap);
+        return writeJson(res, 200, { ok: true, ...resCap });
       }
 
       const botRunMatch = pathname.match(/^\/api\/bots\/([^/]+)\/(run|dry-run)$/);
@@ -332,6 +347,17 @@ export function createKernelApp(cfg, opts = {}) {
         return writeJson(res, 200, { ok: true, bot });
       }
 
+      if (req.method === "GET" && pathname === "/api/policy/rules") {
+        return writeJson(res, 200, { ok: true, rules: listPolicyRules(db) });
+      }
+
+      const policyRevokeMatch = pathname.match(/^\/api\/policy\/rules\/([^/]+)$/);
+      if (req.method === "DELETE" && policyRevokeMatch) {
+        const revoked = revokePolicyRule(db, decodeParam(policyRevokeMatch[1]), "ui");
+        emitEvent("policy.updated", revoked);
+        return writeJson(res, 200, { ok: true, revoked });
+      }
+
       if (req.method === "POST" && pathname === "/api/policy/promote") {
         const body = await readJsonObject(req);
         const cap = registry.get(body.capability);
@@ -343,6 +369,7 @@ export function createKernelApp(cfg, opts = {}) {
           ticketId: body.ticketId || null,
           capabilityMeta: cap,
         });
+        emitEvent("policy.updated", rule);
         return writeJson(res, 200, { ok: true, rule });
       }
 
@@ -353,7 +380,26 @@ export function createKernelApp(cfg, opts = {}) {
       if (req.method === "GET" && pathname === "/api/memory") {
         const q = url.searchParams.get("query") || "";
         const scope = url.searchParams.get("scope") || "";
-        return writeJson(res, 200, { ok: true, memories: gma.list({ scope, query: q }) });
+        const state = url.searchParams.get("state") || "";
+        const mode = url.searchParams.get("mode") || "list";
+        if (mode === "recall") {
+          const rec = await gma.recallContext({
+            scope,
+            query: q,
+            topK: 25,
+            hops: 2,
+            includeRemote: true,
+            includeCandidates: state === "candidate",
+          });
+          return writeJson(res, 200, {
+            ok: true,
+            mode: "recall",
+            memories: rec.items,
+            conflicts: rec.conflicts,
+            remoteStatus: rec.remoteStatus,
+          });
+        }
+        return writeJson(res, 200, { ok: true, mode: "list", memories: gma.list({ scope, query: q, state }) });
       }
       if (req.method === "POST" && pathname === "/api/memory/record") {
         const body = await readJsonObject(req);
@@ -367,6 +413,25 @@ export function createKernelApp(cfg, opts = {}) {
           source: "ui",
           actor: "human",
         });
+        emitEvent("memory.updated", rec);
+        return writeJson(res, 200, { ok: true, record: rec });
+      }
+      if (req.method === "POST" && pathname === "/api/memory/adopt") {
+        const body = await readJsonObject(req);
+        if (!body.id) return writeJson(res, 400, { ok: false, error: "id is required" });
+        const rec = gma.adoptCandidate(String(body.id), {
+          text: body.text !== undefined ? String(body.text) : undefined,
+          condition: body.condition !== undefined ? String(body.condition) : undefined,
+          kind: body.kind !== undefined ? String(body.kind) : undefined,
+          actor: "ui",
+        });
+        emitEvent("memory.updated", rec);
+        return writeJson(res, 200, { ok: true, record: rec });
+      }
+      if (req.method === "POST" && pathname === "/api/memory/reject-candidate") {
+        const body = await readJsonObject(req);
+        if (!body.id) return writeJson(res, 400, { ok: false, error: "id is required" });
+        const rec = gma.rejectCandidate(String(body.id), String(body.reason || "UI에서 제안 후보 반려"));
         emitEvent("memory.updated", rec);
         return writeJson(res, 200, { ok: true, record: rec });
       }
@@ -607,7 +672,8 @@ async function buildOverview({ db, cfg, broker }) {
     .get(day);
   const digestCount = db.prepare(`SELECT COUNT(*) AS cnt FROM digest_items WHERE created_at >= ?`).get(todayStart);
   const undoAvailable = db.prepare(`SELECT COUNT(*) AS cnt FROM undo_log WHERE reverted_at IS NULL`).get();
-  const memoryActive = db.prepare(`SELECT COUNT(*) AS cnt FROM gma_memories WHERE state = 'active'`).get();
+  const memoryActive = db.prepare(`SELECT COUNT(*) AS cnt FROM gma_memories WHERE state = 'active' AND provenance = 'human'`).get();
+  const memoryCand = db.prepare(`SELECT COUNT(*) AS cnt FROM gma_memories WHERE state = 'candidate'`).get();
 
   return {
     ok: true,
@@ -620,6 +686,7 @@ async function buildOverview({ db, cfg, broker }) {
       todayDigests: digestCount?.cnt || 0,
       undoAvailable: undoAvailable?.cnt || 0,
       memoriesActive: memoryActive?.cnt || 0,
+      memoriesCandidate: memoryCand?.cnt || 0,
     },
     clis: await detectClisAsync(cfg),
   };
@@ -678,7 +745,12 @@ async function handleOperatorMcp(rpc, { db, cfg, broker, scheduler, gma }) {
           { name: "kernel_reject", description: "L2 결재 티켓 거절 및 GMA 반례 기록", inputSchema: { type: "object", additionalProperties: false, properties: { ticketId: { type: "string" }, reason: { type: "string" } }, required: ["ticketId"] } },
           { name: "kernel_run_bot", description: "특정 봇 실행 또는 Dry-Run 점검", inputSchema: { type: "object", additionalProperties: false, properties: { botId: { type: "string" }, dryRun: { type: "boolean" }, instruction: { type: "string" } }, required: ["botId"] } },
           { name: "kernel_undo", description: "L1 자동 실행 작업 1클릭 되돌리기", inputSchema: { type: "object", additionalProperties: false, properties: { undoId: { type: "string" } }, required: ["undoId"] } },
-          { name: "kernel_memory_list", description: "GMA 판단 기준·예외 기억 조회", inputSchema: { type: "object", additionalProperties: false, properties: { scope: { type: "string" }, query: { type: "string" } } } },
+          { name: "kernel_memory_list", description: "GMA 판단 기준·예외 기억 조회", inputSchema: { type: "object", additionalProperties: false, properties: { scope: { type: "string" }, query: { type: "string" }, state: { type: "string" } } } },
+          { name: "kernel_memory_search", description: "GMA 상황 회상(FTS5 트라이그램 + 그래프 확산 + gma-hub 연동)", inputSchema: { type: "object", additionalProperties: false, properties: { query: { type: "string" }, scope: { type: "string" }, limit: { type: "integer" } }, required: ["query"] } },
+          { name: "kernel_memory_record", description: "GMA 기준·선호·반례 기록", inputSchema: { type: "object", additionalProperties: false, properties: { text: { type: "string" }, scope: { type: "string" }, kind: { type: "string" }, condition: { type: "string" } }, required: ["text"] } },
+          { name: "kernel_memory_correct", description: "기존 GMA 기준 정정(이력 보존)", inputSchema: { type: "object", additionalProperties: false, properties: { id: { type: "string" }, text: { type: "string" }, condition: { type: "string" }, reason: { type: "string" } }, required: ["id", "text"] } },
+          { name: "kernel_policy_rules", description: "승격된 L1 신뢰 규칙 목록 조회", inputSchema: { type: "object", additionalProperties: false, properties: {} } },
+          { name: "kernel_policy_revoke", description: "승격된 L1 신뢰 규칙 즉시 회수", inputSchema: { type: "object", additionalProperties: false, properties: { ruleId: { type: "string" } }, required: ["ruleId"] } },
         ],
       },
     };
@@ -694,7 +766,12 @@ async function handleOperatorMcp(rpc, { db, cfg, broker, scheduler, gma }) {
       else if (name === "kernel_reject") result = broker.rejectTicket(args.ticketId, { reason: args.reason || "", actor: "mcp" });
       else if (name === "kernel_run_bot") result = await scheduler.runBot(args.botId, { triggerType: "mcp", dryRun: Boolean(args.dryRun), userInstruction: args.instruction });
       else if (name === "kernel_undo") result = await broker.revertUndo(args.undoId);
-      else if (name === "kernel_memory_list") result = gma.list({ scope: args.scope || "", query: args.query || "" });
+      else if (name === "kernel_memory_list") result = gma.list({ scope: args.scope || "", query: args.query || "", state: args.state || "" });
+      else if (name === "kernel_memory_search") result = await gma.recallContext({ query: args.query, scope: args.scope || "", topK: args.limit || 10 });
+      else if (name === "kernel_memory_record") result = gma.record({ text: args.text, scope: args.scope || "global", kind: args.kind || "rule", condition: args.condition || "", source: "mcp", actor: "human" });
+      else if (name === "kernel_memory_correct") result = gma.correct({ id: args.id, text: args.text, condition: args.condition, reason: args.reason || "MCP 정정", actor: "human" });
+      else if (name === "kernel_policy_rules") result = listPolicyRules(db);
+      else if (name === "kernel_policy_revoke") result = revokePolicyRule(db, args.ruleId, "mcp");
       else throw new Error(`Unknown operator tool: ${name}`);
 
       return {

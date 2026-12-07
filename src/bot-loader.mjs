@@ -253,6 +253,7 @@ function normalizeBotSpec(spec, sourcePath, workspaceRoot = "") {
     capabilityLevels: capLevels,
     allowedFeedUrls,
     allowedFeedDomains,
+    continueOnApprove: spec.continue_on_approve || spec.continueOnApprove || null,
     dryRunSample: spec.dryRunSample || null,
     sourcePath,
   };

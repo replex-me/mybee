@@ -401,6 +401,71 @@ details.evidence-drawer summary {
 .gauge-fill { height: 100%; background: var(--l1); }
 .gauge-fill.warn { background: var(--l2); }
 
+.danger-preview-box {
+  padding: 12px;
+  border-radius: 8px;
+  border: 1px solid var(--l3);
+  background: var(--l3-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.danger-title { color: var(--l3); font-size: 13px; font-weight: 700; margin: 0; }
+.mono-path {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  word-break: break-all;
+}
+.filter-bar {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.cap-grid {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.cap-select-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  font-size: 11px;
+  font-weight: 600;
+}
+.cap-select-chip select {
+  appearance: auto;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+}
+.mem-meta-row {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+  font-size: 11px;
+  color: var(--muted);
+  margin-top: 6px;
+}
+.conflict-banner {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--l2);
+  background: var(--l2-bg);
+  font-size: 12px;
+}
+
 @media (max-width: 540px) {
   .app-shell { padding: 12px 12px 64px; }
   .kv-grid { grid-template-columns: 1fr; gap: 2px; }

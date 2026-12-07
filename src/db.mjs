@@ -63,6 +63,8 @@ export function openDatabase(dbPath) {
       summary TEXT NOT NULL DEFAULT '',
       filter_output TEXT NOT NULL DEFAULT '',
       tainted_sources_json TEXT NOT NULL DEFAULT '[]',
+      recalled_memory_ids_json TEXT NOT NULL DEFAULT '[]',
+      context_summary_json TEXT NOT NULL DEFAULT '{}',
       continue_on_approve_json TEXT,
       error TEXT
     );
@@ -97,6 +99,7 @@ export function openDatabase(dbPath) {
       pending_note TEXT NOT NULL DEFAULT '',
       risk_signals_json TEXT NOT NULL DEFAULT '[]',
       evidence_refs_json TEXT NOT NULL DEFAULT '[]',
+      recalled_memory_ids_json TEXT NOT NULL DEFAULT '[]',
       status TEXT NOT NULL DEFAULT 'pending',
       countdown_until TEXT,
       decided_by TEXT,
@@ -181,6 +184,8 @@ export function openDatabase(dbPath) {
       provenance TEXT NOT NULL DEFAULT 'human',
       state TEXT NOT NULL DEFAULT 'active',
       supersedes_id TEXT,
+      remote_id TEXT NOT NULL DEFAULT '',
+      sync_status TEXT NOT NULL DEFAULT 'local',
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
@@ -195,6 +200,18 @@ export function openDatabase(dbPath) {
       created_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_gma_links_nodes ON gma_links(to_id, from_id, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS gma_usage (
+      id TEXT PRIMARY KEY,
+      memory_id TEXT NOT NULL,
+      run_id TEXT NOT NULL,
+      bot_id TEXT NOT NULL DEFAULT '',
+      match_reason TEXT NOT NULL DEFAULT '',
+      outcome TEXT NOT NULL DEFAULT 'injected',
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_gma_usage_mem ON gma_usage(memory_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_gma_usage_run ON gma_usage(run_id);
 
     CREATE TABLE IF NOT EXISTS audit_events (
       id TEXT PRIMARY KEY,
@@ -224,9 +241,55 @@ export function openDatabase(dbPath) {
   ensureColumn(db, "action_tickets", "version", "INTEGER NOT NULL DEFAULT 1");
   ensureColumn(db, "action_tickets", "pending_promote_json", "TEXT");
   ensureColumn(db, "action_tickets", "pending_note", "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, "action_tickets", "recalled_memory_ids_json", "TEXT NOT NULL DEFAULT '[]'");
+  ensureColumn(db, "runs", "recalled_memory_ids_json", "TEXT NOT NULL DEFAULT '[]'");
+  ensureColumn(db, "runs", "context_summary_json", "TEXT NOT NULL DEFAULT '{}'");
   ensureColumn(db, "gma_memories", "provenance", "TEXT NOT NULL DEFAULT 'human'");
+  ensureColumn(db, "gma_memories", "remote_id", "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, "gma_memories", "sync_status", "TEXT NOT NULL DEFAULT 'local'");
+
+  initGmaFts(db);
 
   return db;
+}
+
+function initGmaFts(db) {
+  try {
+    db.exec(`
+      CREATE VIRTUAL TABLE IF NOT EXISTS gma_memory_fts USING fts5(
+        mem_id UNINDEXED,
+        text,
+        condition_text,
+        scope UNINDEXED,
+        tokenize='trigram'
+      );
+    `);
+    backfillGmaFts(db);
+  } catch {
+    // Graceful fallback if SQLite was compiled without FTS5 trigram
+  }
+}
+
+/**
+ * Sync existing active/candidate GMA memories missing from FTS5 index.
+ * @param {DatabaseSync} db
+ */
+export function backfillGmaFts(db) {
+  try {
+    const missing = db
+      .prepare(
+        `SELECT m.id, m.text, m.condition_text, m.scope FROM gma_memories m
+         WHERE m.state IN ('active', 'candidate')
+           AND NOT EXISTS (SELECT 1 FROM gma_memory_fts f WHERE f.mem_id = m.id)`,
+      )
+      .all();
+    const ins = db.prepare(`INSERT INTO gma_memory_fts (mem_id, text, condition_text, scope) VALUES (?, ?, ?, ?)`);
+    for (const row of missing) {
+      ins.run(row.id, row.text, row.condition_text || "", row.scope);
+    }
+  } catch {
+    // Ignore when FTS5 table is unavailable
+  }
 }
 
 function ensureColumn(db, table, colName, colDef) {

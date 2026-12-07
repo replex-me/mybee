@@ -18,6 +18,10 @@ memory:
 capabilities:
   - name: mail.list_unread
     level: L0
+  - name: memory.recall
+    level: L0
+  - name: context.recent_activity
+    level: L0
   - name: mail.label
     level: L1
   - name: mail.save_draft

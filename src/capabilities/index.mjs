@@ -1,0 +1,102 @@
+import { createCalendarCapabilities } from "./calendar.mjs";
+import { createDigestCapabilities } from "./digest.mjs";
+import { createFileCapabilities } from "./files.mjs";
+import { createMailCapabilities } from "./mail.mjs";
+import { createSystemCapabilities } from "./system-ops.mjs";
+import { createWebCapabilities } from "./web-watch.mjs";
+
+/**
+ * Build the central Capability Registry combining all domain tool modules.
+ * @param {object} [opts]
+ * @returns {Map<string, object>}
+ */
+export function buildCapabilityRegistry(opts = {}) {
+  const all = [
+    ...createSystemCapabilities(),
+    ...createWebCapabilities(opts),
+    ...createFileCapabilities(),
+    ...createMailCapabilities(),
+    ...createDigestCapabilities(),
+    ...createCalendarCapabilities(),
+  ];
+  const map = new Map();
+  for (const cap of all) {
+    if (map.has(cap.name)) {
+      throw new Error(`Duplicate capability registration: ${cap.name}`);
+    }
+    map.set(cap.name, cap);
+  }
+  return map;
+}
+
+/**
+ * Validate input arguments strictly against a capability's schema:
+ * rejects prototype pollution keys, unknown keys (additionalProperties: false),
+ * missing required fields, and primitive/array type mismatches.
+ * @param {object} cap
+ * @param {unknown} input
+ * @returns {object}
+ */
+export function validateCapabilityInput(cap, input) {
+  if (input === null || input === undefined) {
+    if (cap.schema?.required?.length) {
+      throw new Error(`Missing required parameters for ${cap.name}`);
+    }
+    return {};
+  }
+  if (typeof input !== "object" || Array.isArray(input)) {
+    throw new Error(`Parameters for ${cap.name} must be an object.`);
+  }
+  const props = cap.schema?.properties || {};
+  const clean = {};
+  for (const key of Object.keys(input)) {
+    if (key === "__proto__" || key === "constructor" || key === "prototype") {
+      throw new Error(`Forbidden key in payload: ${key}`);
+    }
+    if (cap.schema?.additionalProperties !== false && !Object.hasOwn(props, key)) {
+      // Fall through if schema explicitly allows extra properties; by default treat as closed
+    }
+    if (!Object.hasOwn(props, key)) {
+      throw new Error(`Unknown parameter '${key}' for ${cap.name}`);
+    }
+    const spec = props[key];
+    const val = input[key];
+    if (val !== undefined && val !== null) {
+      assertSchemaType(cap.name, key, val, spec);
+      clean[key] = val;
+    }
+  }
+  const required = cap.schema?.required || [];
+  for (const reqKey of required) {
+    if (!Object.hasOwn(clean, reqKey) || clean[reqKey] === "") {
+      throw new Error(`Missing required field '${reqKey}' for ${cap.name}`);
+    }
+  }
+  return clean;
+}
+
+function assertSchemaType(capName, key, val, spec) {
+  const expected = typeof spec === "string" ? spec : spec?.type;
+  if (!expected) return;
+  if (expected === "string") {
+    if (typeof val !== "string") throw new Error(`Field '${key}' for ${capName} must be a string.`);
+    if (Array.isArray(spec?.enum) && !spec.enum.includes(val)) {
+      throw new Error(`Field '${key}' for ${capName} must be one of: ${spec.enum.join(", ")}`);
+    }
+  } else if (expected === "number") {
+    if (typeof val !== "number" || !Number.isFinite(val)) {
+      throw new Error(`Field '${key}' for ${capName} must be a finite number.`);
+    }
+  } else if (expected === "integer") {
+    if (typeof val !== "number" || !Number.isInteger(val)) {
+      throw new Error(`Field '${key}' for ${capName} must be an integer.`);
+    }
+  } else if (expected === "boolean") {
+    if (typeof val !== "boolean") throw new Error(`Field '${key}' for ${capName} must be a boolean.`);
+  } else if (expected === "array") {
+    if (!Array.isArray(val)) throw new Error(`Field '${key}' for ${capName} must be an array.`);
+    if (spec?.items?.type === "string" && val.some((x) => typeof x !== "string")) {
+      throw new Error(`Field '${key}' items for ${capName} must all be strings.`);
+    }
+  }
+}

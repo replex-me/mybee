@@ -1,0 +1,30 @@
+id: file-janitor
+name: 작업폴더 정리 비서
+role: "작업폴더 문서 분류·요약 저장(L1+Undo) 및 삭제(L2)"
+enabled: false
+prerequisite: "정리 대상 파일이 workspace/inbox에 있을 때 켜기"
+cli:
+  primary: codex
+  fallback: claude
+trigger:
+  cron: "0 22 * * *"
+budget:
+  max_cli_runs_per_day: 10
+  max_tool_calls_per_run: 8
+  max_consecutive_errors: 3
+memory:
+  scope: bot:file-janitor
+  inject_top_k: 8
+capabilities:
+  - name: files.list
+    level: L0
+  - name: files.read
+    level: L0
+  - name: files.move
+    level: L1
+  - name: files.write_note
+    level: L1
+  - name: files.delete
+    level: L2
+output:
+  digest_slot: evening

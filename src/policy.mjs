@@ -1,0 +1,256 @@
+import crypto from "node:crypto";
+import path from "node:path";
+import { normalizeSingleEmail } from "./capabilities/mail.mjs";
+import { rememberTrustedDomains } from "./risk.mjs";
+
+export const LEVELS = Object.freeze(["L0", "L1", "L2", "L3"]);
+const DOMAIN_RE = /^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/;
+const SERVICE_NAME_RE = /^[a-z0-9][a-z0-9._-]{1,80}$/;
+
+/**
+ * Evaluate effective execution policy level (L0~L3) fail-closed for a bot + capability + payload.
+ * L3 hard blocks cannot be overridden by promoted rules or bot overrides.
+ * Bot overrides can only tighten restriction (>= defaultLevel).
+ * Unlisted feed URLs and tainted external targets escalate unconditionally to L2.
+ *
+ * @param {object} params
+ * @param {import('node:sqlite').DatabaseSync} params.db
+ * @param {object} params.bot
+ * @param {object} params.capabilityMeta
+ * @param {object} params.payload
+ * @param {Array<object>} [params.riskSignals]
+ * @param {Array<object>} [params.taintedSources]
+ * @returns {{ level: 'L0'|'L1'|'L2'|'L3', reason: string, ruleId: string|null }}
+ */
+export function evaluatePolicy({ db, bot, capabilityMeta, payload, riskSignals = [], taintedSources = [] }) {
+  // 1. Immutable L3 baseline
+  if (capabilityMeta.defaultLevel === "L3" || capabilityMeta.hardLocked) {
+    return { level: "L3", reason: "Capability is permanently hard-locked (L3)", ruleId: null };
+  }
+
+  // 2. Fail-closed per-bot allowlist: bot MUST explicitly declare this capability
+  const botCapLevels = bot?.config?.capabilityLevels;
+  if (!botCapLevels || typeof botCapLevels !== "object" || !Object.hasOwn(botCapLevels, capabilityMeta.name)) {
+    return { level: "L3", reason: `Capability '${capabilityMeta.name}' not explicitly allowed on bot`, ruleId: null };
+  }
+
+  // Bot override can ONLY tighten policy (>= defaultLevel), never downgrade L2 -> L1 or L1 -> L0
+  let level = capabilityMeta.defaultLevel;
+  let reason = `Default capability policy (${level})`;
+  const configured = botCapLevels[capabilityMeta.name];
+  if (configured && LEVELS.includes(configured) && LEVELS.indexOf(configured) >= LEVELS.indexOf(capabilityMeta.defaultLevel)) {
+    level = configured;
+    reason = configured === capabilityMeta.defaultLevel ? reason : `Bot policy tightened (${level})`;
+  }
+
+  // 3. Unlisted web feed URLs must require human L2 approval (prevents L0 HTTP query exfiltration)
+  const hasUnlistedFeed = riskSignals.some((s) => s.code === "unlisted_feed_url");
+  if (hasUnlistedFeed && (level === "L0" || level === "L1")) {
+    return {
+      level: "L2",
+      reason: "Escalated to L2 because URL is outside bot/host feed allowlist",
+      ruleId: null,
+    };
+  }
+
+  // 4. Unconditionally block L0/L1 external mutations when target came from untrusted input
+  const hasTaintHigh = riskSignals.some((s) => s.code === "tainted_recipient_or_url");
+  if (hasTaintHigh && (level === "L0" || level === "L1") && (capabilityMeta.externalEffect || capabilityMeta.name === "web.fetch_feed")) {
+    return {
+      level: "L2",
+      reason: "Escalated to L2 because recipient/URL originated from untrusted external content",
+      ruleId: null,
+    };
+  }
+
+  // 5. Narrow promoted rules (only promote L2 -> L1, never downgrade L3; domain wildcards disabled after untrusted read)
+  const hasExternalUntrustedRead = taintedSources.some((s) => s.capability !== "stage1_filter");
+  if (level === "L2" && !hasTaintHigh && !hasUnlistedFeed) {
+    const now = new Date().toISOString();
+    const rows = db
+      .prepare(
+        `SELECT id, level, match_condition_json FROM policy_rules
+         WHERE enabled = 1 AND capability = ? AND bot_id = ?
+           AND (expires_at IS NULL OR expires_at > ?)
+         ORDER BY created_at DESC`,
+      )
+      .all(capabilityMeta.name, bot.id, now);
+
+    for (const row of rows) {
+      if (row.level !== "L1") continue;
+      const cond = safeJson(row.match_condition_json, {});
+      // Prevent broad domain rules from firing during an externally tainted run unless exact email was promoted
+      if (hasExternalUntrustedRead && cond.toDomain && !cond.toEmail) continue;
+      if (matchesCondition(cond, payload)) {
+        return {
+          level: "L1",
+          reason: "Promoted to L1 by explicit user trust condition",
+          ruleId: row.id,
+        };
+      }
+    }
+  }
+
+  return { level, reason, ruleId: null };
+}
+
+/**
+ * Promote a narrow per-bot L1 trust rule after user explicit approval on an L2 ticket.
+ * Refuses wildcards (`*`), L3/destructive local delete, empty conditions, and untrusted inputs.
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {{ botId: string, capability: string, condition: object, ticketId?: string|null, capabilityMeta: object, expiresInDays?: number }} params
+ * @returns {object}
+ */
+export function promoteTrustRule(db, { botId, capability, condition, ticketId = null, capabilityMeta, expiresInDays = 30 }) {
+  if (!botId || botId === "*") {
+    throw new Error("Trust promotion must target a specific botId (wildcard '*' is forbidden).");
+  }
+  if (!capabilityMeta || capabilityMeta.defaultLevel === "L3" || capabilityMeta.hardLocked) {
+    throw new Error(`Cannot promote trust rule for hard-locked capability: ${capability}`);
+  }
+  if (capabilityMeta.name === "files.delete") {
+    throw new Error("Irreversible file deletion cannot be promoted to automatic L1.");
+  }
+  if (!condition || typeof condition !== "object" || Object.keys(condition).length === 0) {
+    throw new Error("Trust promotion requires a concrete narrow condition.");
+  }
+
+  const sanitized = {};
+  if (capability === "mail.send") {
+    if (typeof condition.toEmail === "string" && condition.toEmail.trim()) {
+      sanitized.toEmail = normalizeSingleEmail(condition.toEmail);
+    } else if (typeof condition.toDomain === "string" && condition.toDomain.trim()) {
+      const dom = condition.toDomain.trim().toLowerCase();
+      if (!DOMAIN_RE.test(dom)) throw new Error(`Invalid toDomain condition: ${condition.toDomain}`);
+      sanitized.toDomain = dom;
+    } else {
+      throw new Error("mail.send trust promotion requires toEmail or toDomain.");
+    }
+  } else if (capability.startsWith("files.")) {
+    if (typeof condition.pathPrefix === "string" && condition.pathPrefix.trim()) {
+      sanitized.pathPrefix = normalizeRelPrefix(condition.pathPrefix);
+    }
+    if (typeof condition.toPrefix === "string" && condition.toPrefix.trim()) {
+      sanitized.toPrefix = normalizeRelPrefix(condition.toPrefix);
+    }
+    if (Object.keys(sanitized).length === 0) {
+      throw new Error("files.* trust promotion requires normalized pathPrefix/toPrefix.");
+    }
+  } else if (capability === "system.restart_service") {
+    if (typeof condition.kind === "string" && SERVICE_NAME_RE.test(condition.kind.trim())) {
+      sanitized.kind = condition.kind.trim();
+    } else {
+      throw new Error("system.restart_service trust promotion requires a valid service name in 'kind'.");
+    }
+  } else {
+    throw new Error(`Trust promotion is not supported for capability: ${capability}`);
+  }
+
+  if (ticketId) {
+    const tRow = db
+      .prepare(`SELECT id, bot_id, capability, raw_payload_json, edited_payload_json FROM action_tickets WHERE id = ?`)
+      .get(ticketId);
+    if (!tRow || tRow.bot_id !== botId || tRow.capability !== capability) {
+      throw new Error("ticketId does not match promoted botId/capability.");
+    }
+    const payload = safeJson(tRow.edited_payload_json || tRow.raw_payload_json, {});
+    if (!matchesCondition(sanitized, payload)) {
+      throw new Error("Promoted trust condition does not match the originating ticket payload.");
+    }
+  }
+
+  const id = crypto.randomUUID();
+  const now = new Date().toISOString();
+  const days = Math.max(1, Math.min(365, Number(expiresInDays) || 30));
+  const expiresAt = new Date(Date.now() + days * 86400 * 1000).toISOString();
+
+  db.prepare(
+    `INSERT INTO policy_rules (id, bot_id, capability, level, match_condition_json, promoted_from_ticket_id, enabled, created_at, expires_at)
+     VALUES (?, ?, ?, 'L1', ?, ?, 1, ?, ?)`,
+  ).run(id, botId, capability, JSON.stringify(sanitized), ticketId || null, now, expiresAt);
+
+  if (sanitized.toDomain) rememberTrustedDomains(db, [sanitized.toDomain], "promoted");
+  if (sanitized.toEmail) rememberTrustedDomains(db, [sanitized.toEmail.split("@")[1]], "promoted");
+
+  return { id, botId, capability, level: "L1", condition: sanitized, createdAt: now, expiresAt };
+}
+
+/**
+ * Suggest a narrow promotion condition based on an L2 payload for optional checkbox UX.
+ * @param {string} capability
+ * @param {object} payload
+ * @returns {object | null}
+ */
+export function inferSuggestedCondition(capability, payload) {
+  if (!payload || typeof payload !== "object") return null;
+  if (capability === "mail.send" && typeof payload.to === "string") {
+    try {
+      const cleanEmail = normalizeSingleEmail(payload.to);
+      return { toDomain: cleanEmail.split("@")[1] };
+    } catch {
+      return null;
+    }
+  }
+  if (capability.startsWith("files.") && typeof payload.toPath === "string" && payload.toPath.includes("/")) {
+    try {
+      const prefix = normalizeRelPrefix(payload.toPath.split("/").slice(0, -1).join("/"));
+      if (prefix) return { pathPrefix: prefix };
+    } catch {
+      return null;
+    }
+  }
+  if (capability === "system.restart_service" && typeof payload.service === "string" && SERVICE_NAME_RE.test(payload.service.trim())) {
+    return { kind: payload.service.trim() };
+  }
+  return null;
+}
+
+function matchesCondition(cond, payload) {
+  if (!cond || Object.keys(cond).length === 0) return false;
+  if (cond.toEmail) {
+    try {
+      if (normalizeSingleEmail(payload?.to) !== cond.toEmail) return false;
+    } catch {
+      return false;
+    }
+  }
+  if (cond.toDomain) {
+    try {
+      const email = normalizeSingleEmail(payload?.to);
+      if (email.split("@")[1] !== cond.toDomain) return false;
+    } catch {
+      return false;
+    }
+  }
+  if (cond.pathPrefix || cond.toPrefix) {
+    const pref = cond.toPrefix || cond.pathPrefix;
+    const rawP = String(payload?.toPath || payload?.path || "");
+    try {
+      const normP = normalizeRelPrefix(rawP);
+      if (normP !== pref && !normP.startsWith(`${pref}/`)) return false;
+    } catch {
+      return false;
+    }
+  }
+  if (cond.kind) {
+    const k = String(payload?.service || payload?.kind || "").trim();
+    if (k !== cond.kind) return false;
+  }
+  return true;
+}
+
+function normalizeRelPrefix(raw) {
+  const cleaned = path.posix.normalize(String(raw || "").trim().replace(/^\/+|\/+$/g, ""));
+  if (!cleaned || cleaned === "." || cleaned.startsWith("..") || cleaned.includes("\0") || cleaned.includes("\\")) {
+    throw new Error(`Invalid relative prefix: ${raw}`);
+  }
+  return cleaned;
+}
+
+function safeJson(raw, fallback) {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return fallback;
+  }
+}

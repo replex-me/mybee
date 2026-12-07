@@ -1,0 +1,19 @@
+{
+  "name": "@replex/local-agent-kernel",
+  "version": "0.1.0",
+  "description": "Zero-dependency local-first control plane and capability broker for running your own AI CLIs safely 24/7.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "bin": {
+    "agent-kernel": "./bin/agent-kernel.mjs"
+  },
+  "scripts": {
+    "start": "node ./bin/agent-kernel.mjs start",
+    "doctor": "node ./bin/agent-kernel.mjs doctor",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {}
+}

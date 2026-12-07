@@ -1,0 +1,26 @@
+id: server-watch
+name: 호스트 상태 감시 봇
+role: "디스크·부하 0원 감시 후 이상 시에만 보고"
+enabled: true
+cli:
+  primary: claude
+  fallback: codex
+trigger:
+  cron: "*/15 * * * *"
+  filter: ./filter.mjs
+budget:
+  max_cli_runs_per_day: 16
+  max_tool_calls_per_run: 4
+  max_consecutive_errors: 3
+memory:
+  scope: bot:server-watch
+  inject_top_k: 5
+capabilities:
+  - name: system.health_check
+    level: L0
+  - name: digest.add_item
+    level: L1
+  - name: system.restart_service
+    level: L2
+output:
+  digest_slot: morning

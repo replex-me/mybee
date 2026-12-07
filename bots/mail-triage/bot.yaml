@@ -1,0 +1,41 @@
+id: mail-triage
+name: 메일 감시 및 초안 비서
+role: "미열람 메일 분류·초안 작성, 외부 발송은 L2 결재 요청"
+enabled: false
+prerequisite: "inbox/mail-queue.json 또는 Blind Vault 메일 API 연결"
+cli:
+  primary: claude
+  fallback: codex
+trigger:
+  cron: "*/10 * * * *"
+budget:
+  max_cli_runs_per_day: 24
+  max_tool_calls_per_run: 8
+  max_consecutive_errors: 3
+memory:
+  scope: bot:mail-triage
+  inject_top_k: 8
+capabilities:
+  - name: mail.list_unread
+    level: L0
+  - name: mail.label
+    level: L1
+  - name: mail.save_draft
+    level: L1
+  - name: mail.send
+    level: L2
+  - name: mail.delete_forever
+    level: L3
+output:
+  digest_slot: morning
+dryRunSample:
+  calls:
+    - capability: mail.label
+      arguments:
+        messageId: sample-001
+        label: partner-quote
+    - capability: mail.send
+      arguments:
+        to: partner@example.com
+        subject: "Re: 서비스 제휴 및 견적 문의드립니다"
+        body: "안녕하세요, 문의 감사합니다. 말씀 주신 일정 기준으로 1차 미팅 가능 시간을 회신드립니다."

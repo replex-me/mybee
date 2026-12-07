@@ -1,0 +1,28 @@
+id: rss-grants-watch
+name: 공개 RSS·공고 감시 봇
+role: "공개 RSS 피드 변화 감지 후 정시 브리핑 정리"
+enabled: false
+prerequisite: "감시할 공개 RSS URL 설정 필요"
+cli:
+  primary: codex
+  fallback: claude
+trigger:
+  cron: "30 7 * * *"
+  allowed_domains:
+    - "www.k-startup.go.kr"
+    - "www.mss.go.kr"
+    - "www.bizinfo.go.kr"
+budget:
+  max_cli_runs_per_day: 12
+  max_tool_calls_per_run: 8
+  max_consecutive_errors: 3
+memory:
+  scope: bot:rss-grants-watch
+  inject_top_k: 6
+capabilities:
+  - name: web.fetch_feed
+    level: L0
+  - name: digest.add_item
+    level: L1
+output:
+  digest_slot: morning

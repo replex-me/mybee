@@ -1,0 +1,26 @@
+id: daily-brief
+name: 아침·저녁 브리핑 비서
+role: "일정·메일 요약을 정시 브리핑 1장으로 정리"
+enabled: false
+prerequisite: "정시 브리핑 확인 준비 시 켜기"
+cli:
+  primary: claude
+  fallback: codex
+trigger:
+  cron: "0 8 * * *"
+budget:
+  max_cli_runs_per_day: 6
+  max_tool_calls_per_run: 6
+  max_consecutive_errors: 3
+memory:
+  scope: bot:daily-brief
+  inject_top_k: 8
+capabilities:
+  - name: calendar.list_events
+    level: L0
+  - name: mail.list_unread
+    level: L0
+  - name: digest.add_item
+    level: L1
+output:
+  digest_slot: morning

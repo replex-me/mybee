@@ -1,0 +1,252 @@
+import { DatabaseSync } from "node:sqlite";
+import fs from "node:fs";
+import path from "node:path";
+
+/**
+ * Open and initialize the SQLite WAL database for the agent kernel.
+ * @param {string} dbPath
+ * @returns {DatabaseSync}
+ */
+export function openDatabase(dbPath) {
+  if (dbPath !== ":memory:") {
+    fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: 0o700 });
+  }
+  const db = new DatabaseSync(dbPath);
+  if (dbPath !== ":memory:") {
+    try {
+      fs.chmodSync(dbPath, 0o600);
+    } catch {
+      // ignore if platform does not support POSIX chmod
+    }
+  }
+  db.exec(`
+    PRAGMA journal_mode = WAL;
+    PRAGMA synchronous = FULL;
+    PRAGMA busy_timeout = 5000;
+    PRAGMA foreign_keys = ON;
+  `);
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS bots (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      role TEXT NOT NULL DEFAULT '',
+      cli_primary TEXT NOT NULL DEFAULT 'claude',
+      cli_fallback TEXT NOT NULL DEFAULT 'codex',
+      schedule TEXT NOT NULL DEFAULT '',
+      filter_cmd TEXT NOT NULL DEFAULT '',
+      daily_run_cap INTEGER NOT NULL DEFAULT 24,
+      max_tool_calls INTEGER NOT NULL DEFAULT 8,
+      max_consecutive_errors INTEGER NOT NULL DEFAULT 3,
+      memory_scope TEXT NOT NULL DEFAULT '',
+      memory_top_k INTEGER NOT NULL DEFAULT 8,
+      output_mode TEXT NOT NULL DEFAULT 'inbox',
+      digest_slot TEXT NOT NULL DEFAULT 'morning',
+      enabled INTEGER NOT NULL DEFAULT 0,
+      killed INTEGER NOT NULL DEFAULT 0,
+      prerequisite TEXT NOT NULL DEFAULT '',
+      config_json TEXT NOT NULL DEFAULT '{}',
+      config_sha256 TEXT NOT NULL DEFAULT '',
+      consecutive_errors INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS runs (
+      id TEXT PRIMARY KEY,
+      bot_id TEXT NOT NULL,
+      trigger_type TEXT NOT NULL,
+      dry_run INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL,
+      cli_used TEXT NOT NULL DEFAULT '',
+      started_at TEXT NOT NULL,
+      finished_at TEXT,
+      summary TEXT NOT NULL DEFAULT '',
+      filter_output TEXT NOT NULL DEFAULT '',
+      tainted_sources_json TEXT NOT NULL DEFAULT '[]',
+      continue_on_approve_json TEXT,
+      error TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_runs_bot_started ON runs(bot_id, started_at DESC);
+
+    CREATE TABLE IF NOT EXISTS steps (
+      id TEXT PRIMARY KEY,
+      run_id TEXT NOT NULL,
+      seq INTEGER NOT NULL,
+      capability TEXT NOT NULL,
+      level TEXT NOT NULL,
+      status TEXT NOT NULL,
+      input_json TEXT NOT NULL,
+      output_json TEXT NOT NULL DEFAULT '{}',
+      tainted INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (run_id) REFERENCES runs(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS action_tickets (
+      id TEXT PRIMARY KEY,
+      run_id TEXT NOT NULL,
+      bot_id TEXT NOT NULL,
+      capability TEXT NOT NULL,
+      title TEXT NOT NULL,
+      summary TEXT NOT NULL DEFAULT '',
+      raw_payload_json TEXT NOT NULL,
+      payload_hash TEXT NOT NULL DEFAULT '',
+      version INTEGER NOT NULL DEFAULT 1,
+      edited_payload_json TEXT,
+      pending_promote_json TEXT,
+      pending_note TEXT NOT NULL DEFAULT '',
+      risk_signals_json TEXT NOT NULL DEFAULT '[]',
+      evidence_refs_json TEXT NOT NULL DEFAULT '[]',
+      status TEXT NOT NULL DEFAULT 'pending',
+      countdown_until TEXT,
+      decided_by TEXT,
+      decided_at TEXT,
+      decision_reason TEXT,
+      execution_result_json TEXT,
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (run_id) REFERENCES runs(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_tickets_status_created ON action_tickets(status, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_tickets_bot_cap_status ON action_tickets(bot_id, capability, status);
+
+    CREATE TABLE IF NOT EXISTS undo_log (
+      id TEXT PRIMARY KEY,
+      run_id TEXT NOT NULL,
+      bot_id TEXT NOT NULL,
+      capability TEXT NOT NULL,
+      summary TEXT NOT NULL,
+      before_state_json TEXT NOT NULL,
+      after_state_json TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      reverted_at TEXT,
+      revert_result TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_undo_created ON undo_log(created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS policy_rules (
+      id TEXT PRIMARY KEY,
+      bot_id TEXT NOT NULL DEFAULT '*',
+      capability TEXT NOT NULL,
+      level TEXT NOT NULL,
+      match_condition_json TEXT NOT NULL DEFAULT '{}',
+      promoted_from_ticket_id TEXT,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      expires_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_policy_lookup ON policy_rules(bot_id, capability, enabled);
+
+    CREATE TABLE IF NOT EXISTS digest_items (
+      id TEXT PRIMARY KEY,
+      run_id TEXT NOT NULL,
+      bot_id TEXT NOT NULL,
+      digest_slot TEXT NOT NULL DEFAULT 'morning',
+      title TEXT NOT NULL,
+      summary_md TEXT NOT NULL,
+      delivered_at TEXT,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS budget_ledger (
+      bot_id TEXT NOT NULL,
+      day TEXT NOT NULL,
+      cli_runs INTEGER NOT NULL DEFAULT 0,
+      tool_calls INTEGER NOT NULL DEFAULT 0,
+      consecutive_errors INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (bot_id, day)
+    );
+
+    CREATE TABLE IF NOT EXISTS known_domains (
+      domain TEXT PRIMARY KEY,
+      first_seen_at TEXT NOT NULL,
+      source TEXT NOT NULL DEFAULT 'history'
+    );
+
+    CREATE TABLE IF NOT EXISTS gma_experiences (
+      id TEXT PRIMARY KEY,
+      scope TEXT NOT NULL,
+      source TEXT NOT NULL,
+      actor TEXT NOT NULL,
+      raw_text TEXT NOT NULL,
+      metadata_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS gma_memories (
+      id TEXT PRIMARY KEY,
+      kind TEXT NOT NULL,
+      scope TEXT NOT NULL,
+      text TEXT NOT NULL,
+      condition_text TEXT NOT NULL DEFAULT '',
+      provenance TEXT NOT NULL DEFAULT 'human',
+      state TEXT NOT NULL DEFAULT 'active',
+      supersedes_id TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_gma_mem_scope_state ON gma_memories(scope, state, updated_at DESC);
+
+    CREATE TABLE IF NOT EXISTS gma_links (
+      id TEXT PRIMARY KEY,
+      from_id TEXT NOT NULL,
+      to_id TEXT NOT NULL,
+      relation TEXT NOT NULL,
+      reason TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_gma_links_nodes ON gma_links(to_id, from_id, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS audit_events (
+      id TEXT PRIMARY KEY,
+      actor TEXT NOT NULL,
+      event_type TEXT NOT NULL,
+      target_id TEXT NOT NULL DEFAULT '',
+      detail_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TRIGGER IF NOT EXISTS trg_audit_no_update
+    BEFORE UPDATE ON audit_events
+    BEGIN
+      SELECT RAISE(ABORT, 'audit_events is immutable');
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_audit_no_delete
+    BEFORE DELETE ON audit_events
+    BEGIN
+      SELECT RAISE(ABORT, 'audit_events is immutable');
+    END;
+  `);
+
+  ensureColumn(db, "bots", "config_sha256", "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, "bots", "consecutive_errors", "INTEGER NOT NULL DEFAULT 0");
+  ensureColumn(db, "action_tickets", "payload_hash", "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, "action_tickets", "version", "INTEGER NOT NULL DEFAULT 1");
+  ensureColumn(db, "action_tickets", "pending_promote_json", "TEXT");
+  ensureColumn(db, "action_tickets", "pending_note", "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, "gma_memories", "provenance", "TEXT NOT NULL DEFAULT 'human'");
+
+  return db;
+}
+
+function ensureColumn(db, table, colName, colDef) {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name);
+  if (!cols.includes(colName)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${colName} ${colDef}`);
+  }
+}
+
+/**
+ * Append a structured immutable audit entry.
+ * @param {DatabaseSync} db
+ * @param {string} actor
+ * @param {string} eventType
+ * @param {string} [targetId]
+ * @param {object} [detail]
+ */
+export function recordAudit(db, actor, eventType, targetId = "", detail = {}) {
+  const id = crypto.randomUUID();
+  db.prepare(
+    `INSERT INTO audit_events (id, actor, event_type, target_id, detail_json, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
+  ).run(id, actor, eventType, targetId, JSON.stringify(detail), new Date().toISOString());
+}

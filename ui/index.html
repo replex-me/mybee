@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#f8fafc" />
+  <title>Agent Kernel — 로컬 봇 결재함</title>
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="status-dot" id="quietDot" aria-hidden="true"></span>
+        <div>
+          <h1 class="brand-title">Agent Kernel</h1>
+          <p class="brand-sub" id="statusLine">상태 확인 중...</p>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <button type="button" class="btn btn-ghost" id="cmdBtn" title="단축키 ⌘K">⌘K 작업 맡기기</button>
+        <button type="button" class="btn btn-ghost" id="logoutBtn" hidden>로그아웃</button>
+      </div>
+    </header>
+
+    <nav class="tabs" role="tablist" aria-label="주요 화면">
+      <button type="button" class="tab active" role="tab" aria-selected="true" data-tab="inbox" id="tabInbox">
+        <span>Inbox</span>
+        <span class="badge badge-amber" id="badgeInbox" hidden>0</span>
+      </button>
+      <button type="button" class="tab" role="tab" aria-selected="false" data-tab="digest" id="tabDigest">
+        <span>Digest &amp; Activity</span>
+        <span class="badge" id="badgeUndo" hidden>0</span>
+      </button>
+      <button type="button" class="tab" role="tab" aria-selected="false" data-tab="bots" id="tabBots">
+        <span>Bots &amp; Trust</span>
+      </button>
+      <button type="button" class="tab" role="tab" aria-selected="false" data-tab="memory" id="tabMemory">
+        <span>Memory</span>
+      </button>
+    </nav>
+
+    <div id="srStatus" class="sr-only" aria-live="polite"></div>
+    <main id="mainContent" class="main-content"></main>
+
+    <div id="toast" class="toast" hidden></div>
+  </div>
+
+  <!-- Login Overlay -->
+  <div id="loginModal" class="modal-backdrop" hidden>
+    <form id="loginForm" class="modal-card login-card">
+      <h2>로컬 봇 운영실 로그인</h2>
+      <p class="muted">실행 권한과 결재함을 보호하기 위해 인증이 필요합니다.</p>
+      <label class="field">
+        <span>사용자 (기본: replex)</span>
+        <input type="text" id="loginUser" placeholder="replex" autocomplete="username" />
+      </label>
+      <label class="field">
+        <span>비밀번호 또는 API 토큰</span>
+        <input type="password" id="loginPass" required autocomplete="current-password" />
+      </label>
+      <p class="error-text" id="loginError" hidden></p>
+      <div class="modal-actions">
+        <button type="submit" class="btn btn-primary">접속하기</button>
+      </div>
+    </form>
+  </div>
+
+  <!-- ⌘K Command Palette Modal -->
+  <div id="cmdModal" class="modal-backdrop" hidden>
+    <div class="modal-card cmd-card" role="dialog" aria-modal="true" aria-label="작업 지시">
+      <div class="modal-head">
+        <h2>작업 맡기기 · 빠른 이동</h2>
+        <button type="button" class="btn btn-ghost btn-sm" id="cmdClose">Esc</button>
+      </div>
+      <form id="cmdForm" class="stack">
+        <label class="field">
+          <span>무엇을 봇에게 맡길까요?</span>
+          <textarea id="cmdInput" rows="3" placeholder="예: 오늘 지원사업 새 공고 정리해서 브리핑에 올려 줘"></textarea>
+        </label>
+        <div class="row-gap">
+          <label class="field flex-1">
+            <span>담당 봇</span>
+            <select id="cmdBotSelect"></select>
+          </label>
+          <label class="checkbox-inline">
+            <input type="checkbox" id="cmdDryRun" checked />
+            <span>Dry-Run으로 먼저 미리보기</span>
+          </label>
+        </div>
+        <div class="modal-actions">
+          <button type="submit" class="btn btn-primary" id="cmdSubmit">실행 요청</button>
+        </div>
+      </form>
+      <div class="quick-nav">
+        <button type="button" class="chip" data-jump="inbox">1 Inbox</button>
+        <button type="button" class="chip" data-jump="digest">2 Digest &amp; Undo</button>
+        <button type="button" class="chip" data-jump="bots">3 Bots &amp; Trust</button>
+        <button type="button" class="chip" data-jump="memory">4 Memory</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Dry-Run Preview / Reject Reason Modal -->
+  <div id="detailModal" class="modal-backdrop" hidden>
+    <div class="modal-card" id="detailModalBody" role="dialog" aria-modal="true"></div>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

@@ -9,6 +9,8 @@ cli:
 trigger:
   cron: "30 7 * * *"
   filter: ./filter.mjs
+  allowed_feeds:
+    - "https://www.mss.go.kr/rss/smba/board/310.do"
   allowed_domains:
     - "www.k-startup.go.kr"
     - "www.mss.go.kr"
@@ -31,3 +33,6 @@ capabilities:
     level: L1
 output:
   digest_slot: morning
+prompt: |
+  1차 필터 공고 목록 중 스타트업·AI·R&D·정책자금 핵심 공고를 선별하세요.
+  필요 시 허용된 공식 상세 링크만 최대 2건 확인한 뒤, 반드시 digest.add_item(slot: "morning")으로 1장 브리핑을 등록하세요.

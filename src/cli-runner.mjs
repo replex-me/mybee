@@ -19,7 +19,8 @@ const CLI_CACHE_TTL_MS = 60_000;
  * @returns {Array<{ id: string, available: boolean, binPath: string|null, version: string|null, authReady: boolean, authHint: string }>}
  */
 export function detectClis(cfg) {
-  const cacheKey = `${cfg?.cliHomeAllowlist?.claudeDir || ""}|${cfg?.cliHomeAllowlist?.codexDir || ""}`;
+  const hasClaudeTok = Boolean(cfg?.claudeOauthToken || process.env.CLAUDE_CODE_OAUTH_TOKEN);
+  const cacheKey = `${cfg?.cliHomeAllowlist?.claudeDir || ""}|${cfg?.cliHomeAllowlist?.codexDir || ""}|${hasClaudeTok ? "1" : "0"}`;
   const cached = _cliDetectCache.get(cacheKey);
   if (cached && Date.now() - cached.ts < CLI_CACHE_TTL_MS) {
     return cached.value;
@@ -53,7 +54,8 @@ export function detectClis(cfg) {
  * @param {object} cfg
  */
 export async function detectClisAsync(cfg) {
-  const cacheKey = `${cfg?.cliHomeAllowlist?.claudeDir || ""}|${cfg?.cliHomeAllowlist?.codexDir || ""}`;
+  const hasClaudeTok = Boolean(cfg?.claudeOauthToken || process.env.CLAUDE_CODE_OAUTH_TOKEN);
+  const cacheKey = `${cfg?.cliHomeAllowlist?.claudeDir || ""}|${cfg?.cliHomeAllowlist?.codexDir || ""}|${hasClaudeTok ? "1" : "0"}`;
   const cached = _cliDetectCache.get(cacheKey);
   if (cached && Date.now() - cached.ts < CLI_CACHE_TTL_MS) {
     return cached.value;
@@ -180,11 +182,12 @@ export async function runCliTurn({ cfg, cliId, prompt, brokerUrl, runToken, time
         "--output-format",
         "json",
       ];
+      const claudeOauthToken = cfg?.claudeOauthToken || process.env.CLAUDE_CODE_OAUTH_TOKEN || "";
       const res = await spawnIsolatedChild({
         bin: detected.binPath,
         args,
         cwd: sandboxDir,
-        env: buildSanitizedCliEnv(cfg),
+        env: buildSanitizedCliEnv(cfg, claudeOauthToken ? { CLAUDE_CODE_OAUTH_TOKEN: claudeOauthToken } : {}),
         stdinText: prompt,
         timeoutMs,
         signal,
@@ -381,6 +384,9 @@ function resolveExecutable(names, extraPaths) {
 async function inspectAuthStateAsync(cliId, cfg, installed) {
   if (!installed) return { authReady: false, authHint: "CLI 미설치" };
   if (cliId === "claude") {
+    if (cfg?.claudeOauthToken || process.env.CLAUDE_CODE_OAUTH_TOKEN) {
+      return { authReady: true, authHint: "Claude OAuth 토큰 확인됨" };
+    }
     const claudeDir = cfg?.cliHomeAllowlist?.claudeDir || path.join(os.homedir(), ".claude");
     const hasCreds = fs.existsSync(path.join(claudeDir, ".credentials.json")) || fs.existsSync(path.join(claudeDir, "settings.json"));
     if (process.platform === "darwin") {
@@ -401,6 +407,9 @@ async function inspectAuthStateAsync(cliId, cfg, installed) {
 function inspectAuthState(cliId, cfg, installed) {
   if (!installed) return { authReady: false, authHint: "CLI 미설치" };
   if (cliId === "claude") {
+    if (cfg?.claudeOauthToken || process.env.CLAUDE_CODE_OAUTH_TOKEN) {
+      return { authReady: true, authHint: "Claude OAuth 토큰 확인됨" };
+    }
     const claudeDir = cfg?.cliHomeAllowlist?.claudeDir || path.join(os.homedir(), ".claude");
     const hasCreds = fs.existsSync(path.join(claudeDir, ".credentials.json")) || fs.existsSync(path.join(claudeDir, "settings.json"));
     if (process.platform === "darwin") {

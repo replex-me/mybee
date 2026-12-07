@@ -7,6 +7,9 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { ensureDataDirs, loadConfig } from "../src/config.mjs";
+import { detectClis, detectClisAsync } from "../src/cli-runner.mjs";
+import { evaluatePolicy } from "../src/policy.mjs";
+import { analyzeRiskSignals } from "../src/risk.mjs";
 import { createKernelApp } from "../src/server.mjs";
 import { summarizePayloadDiff } from "../src/gma-bridge.mjs";
 
@@ -491,6 +494,76 @@ test("Policy governance REST APIs (revoke rule, bot capability tightening only) 
     // rss-grants-watch filter with no feeds configured stays NO_REPLY at 0 cost
     const rssFilter = path.join(REPO_ROOT, "bots", "rss-grants-watch", "filter.mjs");
     assert.equal(execFileSync(process.execPath, [rssFilter], { encoding: "utf8", env: envFilter }).trim(), "NO_REPLY");
+  } finally {
+    await app.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("CLAUDE_CODE_OAUTH_TOKEN enables headless Claude authReady detection and is redacted by BlindVault", async () => {
+  const fakeOauthTok = "sk-ant-oat01-test-headless-oauth-token-value-123456";
+  const { dir, app, cfg } = makeTestKernel({
+    envOverrides: {
+      CLAUDE_CODE_OAUTH_TOKEN: fakeOauthTok,
+    },
+  });
+  await app.start({ enableScheduler: false });
+  try {
+    assert.equal(cfg.claudeOauthToken, fakeOauthTok);
+    const scrubbed = app.vault.redactOutput({ leak: `Bearer ${fakeOauthTok} raw=${fakeOauthTok}` });
+    assert.equal(scrubbed.leak.includes(fakeOauthTok), false, "BlindVault must redact CLAUDE_CODE_OAUTH_TOKEN");
+
+    const syncClis = detectClis(cfg);
+    const asyncClis = await detectClisAsync(cfg);
+    const syncClaude = syncClis.find((c) => c.id === "claude");
+    const asyncClaude = asyncClis.find((c) => c.id === "claude");
+    if (syncClaude?.available) {
+      assert.equal(syncClaude.authReady, true);
+      assert.equal(syncClaude.authHint, "Claude OAuth 토큰 확인됨");
+    }
+    if (asyncClaude?.available) {
+      assert.equal(asyncClaude.authReady, true);
+      assert.equal(asyncClaude.authHint, "Claude OAuth 토큰 확인됨");
+    }
+  } finally {
+    await app.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("web.fetch_feed allows stage1 allowlisted URLs at L0 while escalating injected or non-feed tainted URLs to L2", async () => {
+  const { dir, app, cfg } = makeTestKernel();
+  await app.start({ enableScheduler: false });
+  try {
+    const capFetch = app.registry.get("web.fetch_feed");
+    const bot = {
+      id: "grants-test",
+      config: {
+        capabilityLevels: { "web.fetch_feed": "L0" },
+        allowedFeedDomains: ["www.mss.go.kr"],
+        allowedFeedUrls: [],
+      },
+    };
+    const stage1Url = "https://www.mss.go.kr/site/smba/ex/bbs/View.do?cbIdx=310&bcIdx=1073062";
+    const stage1Taint = [{ capability: "stage1_filter", untrusted: true, excerpt: `{"items":[{"link":"${stage1Url}"}]}` }];
+
+    // 1. Allowlisted URL originating directly from stage1_filter with no non-feed sources -> L0 allowed
+    const sig1 = analyzeRiskSignals({ db: app.db, botId: bot.id, bot, cfg, capabilityMeta: capFetch, rawPayload: { url: stage1Url }, taintedSources: stage1Taint });
+    const pol1 = evaluatePolicy({ db: app.db, bot, capabilityMeta: capFetch, payload: { url: stage1Url }, riskSignals: sig1, taintedSources: stage1Taint });
+    assert.equal(pol1.level, "L0");
+
+    // 2. Same URL injected inside HTML fetched earlier (not present in stage1_filter) -> L2
+    const htmlInjectedUrl = "https://www.mss.go.kr/site/smba/ex/bbs/View.do?cbIdx=310&bcIdx=9999999";
+    const htmlTaint = [...stage1Taint, { capability: "web.fetch_feed", untrusted: true, excerpt: htmlInjectedUrl }];
+    const sig2 = analyzeRiskSignals({ db: app.db, botId: bot.id, bot, cfg, capabilityMeta: capFetch, rawPayload: { url: htmlInjectedUrl }, taintedSources: htmlTaint });
+    const pol2 = evaluatePolicy({ db: app.db, bot, capabilityMeta: capFetch, payload: { url: htmlInjectedUrl }, riskSignals: sig2, taintedSources: htmlTaint });
+    assert.equal(pol2.level, "L2");
+
+    // 3. Same stage1 URL in a session that read mail.list_unread -> L2
+    const mailTaint = [...stage1Taint, { capability: "mail.list_unread", untrusted: true, excerpt: stage1Url }];
+    const sig3 = analyzeRiskSignals({ db: app.db, botId: bot.id, bot, cfg, capabilityMeta: capFetch, rawPayload: { url: stage1Url }, taintedSources: mailTaint });
+    const pol3 = evaluatePolicy({ db: app.db, bot, capabilityMeta: capFetch, payload: { url: stage1Url }, riskSignals: sig3, taintedSources: mailTaint });
+    assert.equal(pol3.level, "L2");
   } finally {
     await app.stop();
     fs.rmSync(dir, { recursive: true, force: true });

@@ -7,6 +7,7 @@ import { rememberTrustedDomains } from "./risk.mjs";
 export const LEVELS = Object.freeze(["L0", "L1", "L2", "L3"]);
 const DOMAIN_RE = /^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/;
 const SERVICE_NAME_RE = /^[a-z0-9][a-z0-9._-]{1,80}$/;
+const CTRL_BIDI_RE = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g;
 
 /**
  * Evaluate effective execution policy level (L0~L3) fail-closed for a bot + capability + payload.
@@ -54,14 +55,35 @@ export function evaluatePolicy({ db, bot, capabilityMeta, payload, riskSignals =
     };
   }
 
-  // 4. Unconditionally block L0/L1 external mutations when target came from untrusted input
+  // 4. Unconditionally block L0/L1 external mutations when target came from untrusted input.
+  // Read-only allowlisted web.fetch_feed is permitted at L0 ONLY when it is allowlisted,
+  // no non-feed untrusted sources were read in the session, and the URL came directly from stage1_filter.
   const hasTaintHigh = riskSignals.some((s) => s.code === "tainted_recipient_or_url");
-  if (hasTaintHigh && (level === "L0" || level === "L1") && (capabilityMeta.externalEffect || capabilityMeta.name === "web.fetch_feed")) {
-    return {
-      level: "L2",
-      reason: "Escalated to L2 because recipient/URL originated from untrusted external content",
-      ruleId: null,
-    };
+  if (hasTaintHigh && (level === "L0" || level === "L1")) {
+    if (capabilityMeta.externalEffect) {
+      return {
+        level: "L2",
+        reason: "Escalated to L2 because recipient/URL originated from untrusted external content",
+        ruleId: null,
+      };
+    }
+    if (capabilityMeta.name === "web.fetch_feed") {
+      const onlyFeedSources = taintedSources.every(
+        (s) => s.capability === "stage1_filter" || s.capability === "web.fetch_feed",
+      );
+      const stage1Blob = normalizeMatchText(
+        taintedSources.filter((s) => s.capability === "stage1_filter").map((s) => s.excerpt || "").join("\n"),
+      );
+      const targetUrl = normalizeMatchText(payload?.url || "");
+      const fromStage1 = Boolean(targetUrl && stage1Blob && stage1Blob.includes(targetUrl));
+      if (hasUnlistedFeed || !onlyFeedSources || !fromStage1) {
+        return {
+          level: "L2",
+          reason: "Escalated to L2 because URL originated from untrusted external content outside stage1 allowlisted feed",
+          ruleId: null,
+        };
+      }
+    }
   }
 
   // 5. Narrow promoted rules (only promote L2 -> L1, never downgrade L3; domain wildcards disabled after untrusted read)
@@ -254,6 +276,10 @@ function safeJson(raw, fallback) {
   } catch {
     return fallback;
   }
+}
+
+function normalizeMatchText(s) {
+  return String(s || "").normalize("NFKC").replace(CTRL_BIDI_RE, "").toLowerCase();
 }
 
 /**

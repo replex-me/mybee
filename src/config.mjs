@@ -137,6 +137,7 @@ export function loadConfig(env = process.env) {
       claudeDir: env.AGENT_KERNEL_CLAUDE_HOME || "",
       codexDir: env.AGENT_KERNEL_CODEX_HOME || "",
     },
+    claudeOauthToken: (env.CLAUDE_CODE_OAUTH_TOKEN || "").trim(),
     allowedRestartServices: parseList(env.AGENT_KERNEL_ALLOWED_SERVICES),
   };
 }

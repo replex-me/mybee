@@ -3,7 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { getBot, listBots } from "./bot-loader.mjs";
-import { buildSanitizedCliEnv, runCliTurn } from "./cli-runner.mjs";
+import { buildSanitizedCliEnv, detectClisAsync, runCliTurn } from "./cli-runner.mjs";
 import { localDayKey } from "./config.mjs";
 import { ContextAssembler } from "./context.mjs";
 import { recordAudit } from "./db.mjs";
@@ -247,12 +247,25 @@ export class BotScheduler {
 
       this._incrementLedger(botId, day, true, false);
 
+      let selectedCli = bot.cliPrimary;
       let cliUsed = bot.cliPrimary;
+      let allowFallback = Boolean(bot.cliFallback && bot.cliFallback !== bot.cliPrimary);
+      if (!this.mockCliHandler && allowFallback) {
+        const clis = await detectClisAsync(this.cfg);
+        const primaryInfo = clis.find((c) => c.id === bot.cliPrimary);
+        const fallbackInfo = clis.find((c) => c.id === bot.cliFallback);
+        if ((!primaryInfo?.available || !primaryInfo?.authReady) && fallbackInfo?.available && fallbackInfo?.authReady) {
+          selectedCli = bot.cliFallback;
+          cliUsed = `${bot.cliFallback} (auth-ready)`;
+          allowFallback = false;
+        }
+      }
+
       let cliOut;
       try {
         cliOut = await runCliTurn({
           cfg: this.cfg,
-          cliId: bot.cliPrimary,
+          cliId: selectedCli,
           prompt,
           brokerUrl,
           runToken: sessionToken,
@@ -260,7 +273,7 @@ export class BotScheduler {
           mockHandler: this.mockCliHandler,
         });
       } catch (primaryErr) {
-        if (bot.cliFallback && bot.cliFallback !== bot.cliPrimary && (!sess || sess.stepSeq === 0) && !abortController.signal.aborted) {
+        if (allowFallback && (!sess || sess.stepSeq === 0) && !abortController.signal.aborted) {
           cliUsed = `${bot.cliFallback} (fallback)`;
           cliOut = await runCliTurn({
             cfg: this.cfg,

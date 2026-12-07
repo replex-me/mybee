@@ -38,6 +38,9 @@ export function createKernelApp(cfg, opts = {}) {
     memoryOverrides: opts.vaultOverrides || {},
     allowKeychain: opts.allowKeychain !== false,
   });
+  if (cfg.claudeOauthToken) {
+    vault._trackSecretValue("claude.oauth_token", cfg.claudeOauthToken);
+  }
   const gma = new GmaBridge(db, { gmaUrl: cfg.gmaUrl, gmaToken: cfg.gmaToken });
   const registry = buildCapabilityRegistry(opts.capabilityOpts || {});
   loadBotsFromDir(db, cfg.botsDir, { workspaceRoot: cfg.workspaceRoot });
@@ -108,7 +111,7 @@ export function createKernelApp(cfg, opts = {}) {
     });
   });
 
-  server.requestTimeout = 30000;
+  server.requestTimeout = 150000;
   server.headersTimeout = 10000;
   server.keepAliveTimeout = 5000;
 

@@ -25,15 +25,19 @@ export function createDigestCapabilities() {
         const slot = input.slot === "evening" ? "evening" : "morning";
         const id = crypto.randomUUID();
         const now = new Date().toISOString();
+        const rawTitle = String(input.title).slice(0, 140);
+        const rawSummary = String(input.summary).slice(0, 4000);
+        const safeTitle = ctx.vault ? String(ctx.vault.redactOutput(rawTitle)) : rawTitle;
+        const safeSummary = ctx.vault ? String(ctx.vault.redactOutput(rawSummary)) : rawSummary;
         ctx.db
           .prepare(
             `INSERT INTO digest_items (id, run_id, bot_id, digest_slot, title, summary_md, created_at)
              VALUES (?, ?, ?, ?, ?, ?, ?)`,
           )
-          .run(id, ctx.runId, ctx.botId, slot, String(input.title).slice(0, 140), String(input.summary).slice(0, 4000), now);
+          .run(id, ctx.runId, ctx.botId, slot, safeTitle, safeSummary, now);
         return {
-          data: { digestId: id, slot, title: input.title },
-          summary: `정시 브리핑(${slot}) 항목 추가: ${input.title}`,
+          data: { digestId: id, slot, title: safeTitle },
+          summary: `정시 브리핑(${slot}) 항목 추가: ${safeTitle}`,
           undoBefore: { digestId: id },
           undoAfter: { slot },
         };

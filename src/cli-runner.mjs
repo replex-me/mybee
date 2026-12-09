@@ -30,7 +30,13 @@ export function detectClis(cfg) {
     let version = null;
     if (binPath) {
       try {
-        version = execFileSync(binPath, cand.versionArgs, { encoding: "utf8", timeout: 2000 }).trim().split("\n")[0];
+        version = execFileSync(binPath, cand.versionArgs, {
+          encoding: "utf8",
+          timeout: 2000,
+          env: buildSanitizedCliEnv(cfg),
+        })
+          .trim()
+          .split("\n")[0];
       } catch {
         version = "installed";
       }
@@ -66,9 +72,14 @@ export async function detectClisAsync(cfg) {
       let version = null;
       if (binPath) {
         version = await new Promise((resolve) => {
-          execFile(binPath, cand.versionArgs, { encoding: "utf8", timeout: 2000 }, (err, stdout) => {
-            resolve(err ? "installed" : String(stdout || "").trim().split("\n")[0]);
-          });
+          execFile(
+            binPath,
+            cand.versionArgs,
+            { encoding: "utf8", timeout: 2000, env: buildSanitizedCliEnv(cfg) },
+            (err, stdout) => {
+              resolve(err ? "installed" : String(stdout || "").trim().split("\n")[0]);
+            },
+          );
         });
       }
       const auth = await inspectAuthStateAsync(cand.id, cfg, Boolean(binPath));
@@ -134,7 +145,7 @@ export async function runCliTurn({ cfg, cliId, prompt, brokerUrl, runToken, time
     throw new Error(`CLI '${cliId}' is not installed on this machine.`);
   }
 
-  const sandboxDir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-kernel-turn-"));
+  const sandboxDir = fs.mkdtempSync(path.join(os.tmpdir(), "mybee-turn-"));
   try {
     fs.chmodSync(sandboxDir, 0o700);
   } catch {
@@ -229,7 +240,7 @@ export async function runCliTurn({ cfg, cliId, prompt, brokerUrl, runToken, time
           "",
           "[mcp_servers.kernel]",
           `url = "${escapedUrl}"`,
-          'bearer_token_env_var = "AGENT_KERNEL_RUN_TOKEN"',
+          'bearer_token_env_var = "MYBEE_RUN_TOKEN"',
           'default_tools_approval_mode = "approve"',
           "",
         ].join("\n"),
@@ -251,7 +262,7 @@ export async function runCliTurn({ cfg, cliId, prompt, brokerUrl, runToken, time
         cwd: sandboxDir,
         env: buildSanitizedCliEnv(cfg, {
           CODEX_HOME: codexHome,
-          AGENT_KERNEL_RUN_TOKEN: runToken,
+          MYBEE_RUN_TOKEN: runToken,
         }),
         stdinText: prompt,
         timeoutMs,
@@ -260,13 +271,13 @@ export async function runCliTurn({ cfg, cliId, prompt, brokerUrl, runToken, time
     }
 
     if (cliId === "ollama") {
-      const args = ["run", process.env.AGENT_KERNEL_OLLAMA_MODEL || "llama3.2", prompt];
+      const args = ["run", process.env.MYBEE_OLLAMA_MODEL || process.env.AGENT_KERNEL_OLLAMA_MODEL || "llama3.2"];
       return await spawnIsolatedChild({
         bin: detected.binPath,
         args,
         cwd: sandboxDir,
         env: buildSanitizedCliEnv(cfg),
-        stdinText: "",
+        stdinText: prompt,
         timeoutMs,
         signal,
       });
@@ -391,9 +402,14 @@ async function inspectAuthStateAsync(cliId, cfg, installed) {
     const hasCreds = fs.existsSync(path.join(claudeDir, ".credentials.json")) || fs.existsSync(path.join(claudeDir, "settings.json"));
     if (process.platform === "darwin") {
       const ok = await new Promise((resolve) => {
-        execFile("/usr/bin/security", ["find-generic-password", "-s", "Claude Code-credentials"], { timeout: 1000 }, (err) => {
-          resolve(!err);
-        });
+        execFile(
+          "/usr/bin/security",
+          ["find-generic-password", "-s", "Claude Code-credentials"],
+          { timeout: 1000, env: buildSanitizedCliEnv(cfg) },
+          (err) => {
+            resolve(!err);
+          },
+        );
       });
       if (ok) return { authReady: true, authHint: "Claude Keychain OAuth 확인됨" };
     }
@@ -417,6 +433,7 @@ function inspectAuthState(cliId, cfg, installed) {
         execFileSync("/usr/bin/security", ["find-generic-password", "-s", "Claude Code-credentials"], {
           stdio: "ignore",
           timeout: 1000,
+          env: buildSanitizedCliEnv(cfg),
         });
         return { authReady: true, authHint: "Claude Keychain OAuth 확인됨" };
       } catch {

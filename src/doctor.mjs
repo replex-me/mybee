@@ -1,17 +1,44 @@
 import fs from "node:fs";
 import path from "node:path";
-import { detectClis } from "./cli-runner.mjs";
+import { createRuntimeAdapterRegistry } from "./adapters/registry.mjs";
+import { resolveAgeBinary } from "./vault.mjs";
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
 
 /**
- * Self-audit security and runtime health checks (`agent-kernel doctor`).
+ * Self-audit security and runtime health checks (`mybee doctor`).
  * Verifies loopback bind, auth/MCP token isolation, file permissions, symlink confinement, SQLite WAL, and filter integrity.
  *
  * @param {{ cfg: object, db?: import('node:sqlite').DatabaseSync }} params
  * @returns {{ ok: boolean, checks: Array<{ id: string, status: 'pass'|'warn'|'fail', detail: string }>, clis: Array<object> }}
  */
+/**
+ * Synchronous self-audit security and runtime checks (`mybee doctor`).
+ * Verifies loopback bind, auth/MCP token isolation, file permissions, symlink confinement, SQLite WAL, and filter integrity.
+ *
+ * @param {{ cfg: object, db?: import('node:sqlite').DatabaseSync }} params
+ * @returns {{ ok: boolean, checks: Array<{ id: string, status: 'pass'|'warn'|'fail', detail: string }>, clis: Array<object>, adapters: object }}
+ */
 export function runDoctor({ cfg, db }) {
+  const checks = collectBaseDoctorChecks({ cfg, db });
+  const adapters = createRuntimeAdapterRegistry({ cfg }).detectAll(cfg);
+  return finalizeDoctorResult(checks, adapters);
+}
+
+/**
+ * Non-blocking async self-audit for HTTP `/api/doctor` so probing external CLIs does not block the event loop.
+ *
+ * @param {{ cfg: object, db?: import('node:sqlite').DatabaseSync, adapterRegistry?: object }} params
+ * @returns {Promise<{ ok: boolean, checks: Array<{ id: string, status: 'pass'|'warn'|'fail', detail: string }>, clis: Array<object>, adapters: object }>}
+ */
+export async function runDoctorAsync({ cfg, db, adapterRegistry = null }) {
+  const checks = collectBaseDoctorChecks({ cfg, db });
+  const reg = adapterRegistry || createRuntimeAdapterRegistry({ cfg });
+  const adapters = await reg.detectAllAsync(cfg);
+  return finalizeDoctorResult(checks, adapters);
+}
+
+function collectBaseDoctorChecks({ cfg, db }) {
   const checks = [];
 
   // 1. Bind address check
@@ -34,9 +61,9 @@ export function runDoctor({ cfg, db }) {
   if (!cfg.requireAuth) {
     checks.push({ id: "mcp_auth", status: "warn", detail: "MCP auth skipped in unauthenticated loopback mode" });
   } else if (cfg.mcpToken && cfg.mcpToken !== cfg.apiToken && cfg.mcpToken !== cfg.uiPassword) {
-    checks.push({ id: "mcp_auth", status: "pass", detail: "Dedicated AGENT_KERNEL_MCP_TOKEN configured and isolated" });
+    checks.push({ id: "mcp_auth", status: "pass", detail: "Dedicated MYBEE_MCP_TOKEN (or AGENT_KERNEL_MCP_TOKEN) configured and isolated" });
   } else {
-    checks.push({ id: "mcp_auth", status: "warn", detail: "AGENT_KERNEL_MCP_TOKEN not set (/mcp fails closed until set)" });
+    checks.push({ id: "mcp_auth", status: "warn", detail: "MYBEE_MCP_TOKEN not set (/mcp fails closed until set)" });
   }
 
   // 4. Data directory & sensitive file permissions (0700 dir / 0600 files)
@@ -121,17 +148,47 @@ export function runDoctor({ cfg, db }) {
     });
   }
 
-  // 9. CLIs available
-  const clis = detectClis(cfg);
+  const ageBin = resolveAgeBinary("age");
+  const hasVaultFile = Boolean(cfg.vaultAgeFile && fs.existsSync(cfg.vaultAgeFile));
+  checks.push({
+    id: "age_vault",
+    status: ageBin ? "pass" : hasVaultFile ? "fail" : "warn",
+    detail: ageBin
+      ? `Encrypted age vault ready (${ageBin})`
+      : hasVaultFile
+        ? `vault.age exists at ${cfg.vaultAgeFile} but 'age' binary not found`
+        : "Optional 'age' binary not installed (Keychain fallback active; install age for encrypted vault.age)",
+  });
+
+  return checks;
+}
+
+function finalizeDoctorResult(checks, adapters) {
+  const nativeEntry = adapters.adapters.find((a) => a.id === "native");
+  const clis = nativeEntry?.clis || [];
   const avail = clis.filter((c) => c.available).map((c) => c.id);
   checks.push({
     id: "cli_detection",
     status: avail.length > 0 ? "pass" : "warn",
     detail: avail.length > 0 ? `Detected CLIs: ${avail.join(", ")}` : "No CLI binaries found in PATH yet",
   });
+  const availAdapters = adapters.adapters.filter((a) => a.available).map((a) => a.id);
+  checks.push({
+    id: "runtime_adapters",
+    status: availAdapters.length > 0 ? "pass" : "warn",
+    detail: `Default=${adapters.defaultAdapter}; ${adapters.adapters.map((a) => `${a.id}:${a.available ? "ready" : "missing"}`).join(", ")}`,
+  });
+  const drvList = adapters.drivers?.drivers || [];
+  const gwsMissing = (adapters.drivers?.mailDriver === "gws" || adapters.drivers?.calendarDriver === "gws") && !drvList.find((d) => d.id === "gws")?.available;
+  const himMissing = adapters.drivers?.mailDriver === "himalaya" && !drvList.find((d) => d.id === "himalaya")?.available;
+  checks.push({
+    id: "mail_calendar_drivers",
+    status: gwsMissing || himMissing ? "fail" : drvList.some((d) => d.available) ? "pass" : "warn",
+    detail: `Mail=${adapters.drivers?.mailDriver || "local"}, Calendar=${adapters.drivers?.calendarDriver || "local"}; ${drvList.map((d) => `${d.id}:${d.available ? d.version || "ready" : "missing"}`).join(", ")}`,
+  });
 
   const ok = !checks.some((c) => c.status === "fail");
-  return { ok, checks, clis };
+  return { ok, checks, clis, adapters };
 }
 
 function scanForbiddenWorkspaceFiles(dir, depth = 0, seenDirs = new Set()) {

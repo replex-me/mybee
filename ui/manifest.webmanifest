@@ -1,8 +1,8 @@
 {
-  "name": "Agent Kernel",
-  "short_name": "AgentKernel",
+  "name": "MyBee",
+  "short_name": "MyBee",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#f8fafc",
-  "theme_color": "#0f172a"
+  "background_color": "#ffffff",
+  "theme_color": "#18181b"
 }

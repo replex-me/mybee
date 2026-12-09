@@ -1,7 +1,40 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 
 const SECRET_KEY_RE = /^[A-Za-z0-9._:/-]{1,120}$/;
+
+/**
+ * Resolve `age` or `age-keygen` across Apple Silicon Homebrew, Intel Homebrew, and standard Linux paths.
+ * @param {"age"|"age-keygen"} [name]
+ * @returns {string | null}
+ */
+export function resolveAgeBinary(name = "age") {
+  const pathDirs = (process.env.PATH || "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
+    .split(":")
+    .filter(Boolean)
+    .map((d) => path.join(d, name));
+  for (const cand of [`/opt/homebrew/bin/${name}`, `/usr/local/bin/${name}`, `/usr/bin/${name}`, ...pathDirs]) {
+    try {
+      if (cand && fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+        fs.accessSync(cand, fs.constants.X_OK);
+        return cand;
+      }
+    } catch {
+      // continue scanning candidates
+    }
+  }
+  return null;
+}
+
+function sanitizedVaultEnv() {
+  return {
+    HOME: os.homedir(),
+    PATH: "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+    LANG: "en_US.UTF-8",
+  };
+}
 
 /**
  * Blind Credential Vault.
@@ -36,6 +69,8 @@ export class BlindVault {
     if (urlEnc.length >= 8) this._recentSecrets.add(urlEnc);
     const b64 = Buffer.from(value, "utf8").toString("base64");
     if (b64.length >= 8) this._recentSecrets.add(b64);
+    const b64url = Buffer.from(value, "utf8").toString("base64url");
+    if (b64url.length >= 8) this._recentSecrets.add(b64url);
   }
 
   /**
@@ -63,36 +98,43 @@ export class BlindVault {
     }
 
     if (this.ageFile && this.ageKeyFile && fs.existsSync(this.ageFile) && fs.existsSync(this.ageKeyFile)) {
-      try {
-        const raw = execFileSync("/opt/homebrew/bin/age", ["-d", "-i", this.ageKeyFile, this.ageFile], {
-          encoding: "utf8",
-          timeout: 4000,
-        });
-        const map = JSON.parse(raw);
-        if (map && typeof map === "object" && Object.hasOwn(map, key)) {
-          const val = String(map[key]);
-          this._trackSecretValue(key, val);
-          return val;
+      const ageBin = resolveAgeBinary("age");
+      if (ageBin) {
+        try {
+          const raw = execFileSync(ageBin, ["-d", "-i", this.ageKeyFile, this.ageFile], {
+            encoding: "utf8",
+            timeout: 4000,
+            env: sanitizedVaultEnv(),
+          });
+          const map = JSON.parse(raw);
+          if (map && typeof map === "object" && Object.hasOwn(map, key)) {
+            const val = String(map[key]);
+            this._trackSecretValue(key, val);
+            return val;
+          }
+        } catch {
+          // Fall through cleanly; doctor surfaces vault decryption issues
         }
-      } catch {
-        // Fall through cleanly; doctor surfaces vault decryption issues
       }
     }
 
     if (this.allowKeychain) {
-      try {
-        const val = execFileSync(
-          "/usr/bin/security",
-          ["find-generic-password", "-s", "replex.agent-kernel", "-a", key, "-w"],
-          { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 3000 },
-        ).trim();
-        if (val) {
-          this._trackSecretValue(key, val);
-          return val;
+      for (const svc of ["replex.mybee", "replex.agent-kernel"]) {
+        try {
+          const val = execFileSync(
+            "/usr/bin/security",
+            ["find-generic-password", "-s", svc, "-a", key, "-w"],
+            { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 3000, env: sanitizedVaultEnv() },
+          ).trim();
+          if (val) {
+            this._trackSecretValue(key, val);
+            return val;
+          }
+        } catch {
+          // Try legacy Keychain service name or return null
         }
-      } catch {
-        return null;
       }
+      return null;
     }
 
     return null;
@@ -122,6 +164,7 @@ export class BlindVault {
       }
       out = out.replace(/sk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}/g, "[REDACTED_KEY]");
       out = out.replace(/Bearer\s+[A-Za-z0-9._~+/=-]{12,}/gi, "Bearer [REDACTED_TOKEN]");
+      out = out.replace(/Basic\s+[A-Za-z0-9+/_-]{8,}={0,2}/gi, "Basic [REDACTED_BASIC]");
       return out;
     }
     if (Array.isArray(value)) {

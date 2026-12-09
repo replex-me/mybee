@@ -1,18 +1,24 @@
 {
-  "name": "@replex/local-agent-kernel",
+  "name": "@replex/mybee",
   "version": "0.1.0",
-  "description": "Zero-dependency local-first control plane and capability broker for running your own AI CLIs safely 24/7.",
+  "description": "MyBee — zero-dependency local-first AI agent control plane and capability broker for running your own CLIs safely 24/7.",
   "license": "Apache-2.0",
   "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/replex-me/mybee.git"
+  },
+  "homepage": "https://github.com/replex-me/mybee#readme",
   "engines": {
     "node": ">=22.13.0"
   },
   "bin": {
-    "agent-kernel": "./bin/agent-kernel.mjs"
+    "mybee": "./bin/mybee.mjs",
+    "agent-kernel": "./bin/mybee.mjs"
   },
   "scripts": {
-    "start": "node ./bin/agent-kernel.mjs start",
-    "doctor": "node ./bin/agent-kernel.mjs doctor",
+    "start": "node ./bin/mybee.mjs start",
+    "doctor": "node ./bin/mybee.mjs doctor",
     "test": "node --test test/*.test.mjs"
   },
   "dependencies": {}

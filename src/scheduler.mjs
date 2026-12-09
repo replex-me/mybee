@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { createRuntimeAdapterRegistry } from "./adapters/registry.mjs";
 import { getBot, listBots } from "./bot-loader.mjs";
 import { buildSanitizedCliEnv, detectClisAsync, runCliTurn } from "./cli-runner.mjs";
 import { localDayKey } from "./config.mjs";
@@ -70,7 +71,7 @@ export class BotScheduler {
   /**
    * @param {object} deps
    */
-  constructor({ db, cfg, broker, gma, onEvent, brokerBaseUrlProvider, mockCliHandler = null }) {
+  constructor({ db, cfg, broker, gma, onEvent, brokerBaseUrlProvider, mockCliHandler = null, adapterRegistry = null }) {
     this.db = db;
     this.cfg = cfg;
     this.broker = broker;
@@ -78,6 +79,7 @@ export class BotScheduler {
     this.onEvent = onEvent || (() => {});
     this.brokerBaseUrlProvider = brokerBaseUrlProvider;
     this.mockCliHandler = mockCliHandler;
+    this.adapterRegistry = adapterRegistry || createRuntimeAdapterRegistry({ cfg });
     this.contextAssembler = new ContextAssembler();
     this._timer = null;
     this._lastMinuteKey = "";
@@ -132,6 +134,9 @@ export class BotScheduler {
     if (!bot) throw httpErr(404, `Bot not found: ${botId}`);
     if (bot.killed) {
       throw httpErr(409, `Bot '${botId}' is halted by kill switch; revive it first.`);
+    }
+    if (String(opts.triggerType || "").startsWith("gateway:") && !bot.enabled) {
+      throw httpErr(409, `Bot '${botId}' is disabled for external gateway ingress.`);
     }
     if (this._inFlight.has(botId)) {
       throw httpErr(409, `Bot '${botId}' already has an active run in progress.`);
@@ -219,6 +224,9 @@ export class BotScheduler {
       if (filterOut && filterOut.trim() !== "NO_REPLY") {
         this.broker.recordUntrustedContext(sess, "stage1_filter", filterOut);
       }
+      if (typeof opts.triggerType === "string" && opts.triggerType.startsWith("gateway:") && opts.userInstruction) {
+        this.broker.recordUntrustedContext(sess, opts.triggerType, opts.userInstruction);
+      }
 
       const brokerUrl = `${this.brokerBaseUrlProvider()}/broker/mcp`;
       const prompt = buildCliPrompt({
@@ -241,8 +249,8 @@ export class BotScheduler {
         const previewSummary = `드라이런 시뮬레이션 완료 (예상 동작 ${closed?.previewActions?.length || 0}건)`;
         this.db
           .prepare(`UPDATE runs SET status = 'completed', cli_used = 'dry-run-sim', finished_at = ?, summary = ?, filter_output = ? WHERE id = ?`)
-          .run(doneIso, previewSummary, filterOut, runId);
-        return { ...this.getRun(runId), previewActions: closed?.previewActions || [] };
+          .run(doneIso, previewSummary, this._redactText(filterOut), runId);
+        return { ...this.getRun(runId), previewActions: this._redactObj(closed?.previewActions || []) };
       }
 
       this._incrementLedger(botId, day, true, false);
@@ -250,42 +258,125 @@ export class BotScheduler {
       let selectedCli = bot.cliPrimary;
       let cliUsed = bot.cliPrimary;
       let allowFallback = Boolean(bot.cliFallback && bot.cliFallback !== bot.cliPrimary);
-      if (!this.mockCliHandler && allowFallback) {
-        const clis = await detectClisAsync(this.cfg);
-        const primaryInfo = clis.find((c) => c.id === bot.cliPrimary);
-        const fallbackInfo = clis.find((c) => c.id === bot.cliFallback);
-        if ((!primaryInfo?.available || !primaryInfo?.authReady) && fallbackInfo?.available && fallbackInfo?.authReady) {
-          selectedCli = bot.cliFallback;
-          cliUsed = `${bot.cliFallback} (auth-ready)`;
-          allowFallback = false;
-        }
-      }
-
       let cliOut;
-      try {
-        cliOut = await runCliTurn({
-          cfg: this.cfg,
-          cliId: selectedCli,
-          prompt,
-          brokerUrl,
-          runToken: sessionToken,
-          signal: abortController.signal,
-          mockHandler: this.mockCliHandler,
-        });
-      } catch (primaryErr) {
-        if (allowFallback && (!sess || sess.stepSeq === 0) && !abortController.signal.aborted) {
-          cliUsed = `${bot.cliFallback} (fallback)`;
+
+      if (this.mockCliHandler) {
+        try {
           cliOut = await runCliTurn({
             cfg: this.cfg,
-            cliId: bot.cliFallback,
+            cliId: selectedCli,
             prompt,
             brokerUrl,
             runToken: sessionToken,
             signal: abortController.signal,
             mockHandler: this.mockCliHandler,
           });
+        } catch (primaryErr) {
+          if (allowFallback && (!sess || sess.stepSeq === 0) && !abortController.signal.aborted) {
+            cliUsed = `${bot.cliFallback} (fallback)`;
+            cliOut = await runCliTurn({
+              cfg: this.cfg,
+              cliId: bot.cliFallback,
+              prompt,
+              brokerUrl,
+              runToken: sessionToken,
+              signal: abortController.signal,
+              mockHandler: this.mockCliHandler,
+            });
+          } else {
+            throw primaryErr;
+          }
+        }
+      } else {
+        const statuses = await this.adapterRegistry.detectAllAsync(this.cfg);
+        const requestedAdapter = String(bot?.config?.runtime?.adapter || this.cfg?.runtimeDefault || "native").trim().toLowerCase();
+        const hasIndirectExternalContext = Boolean(
+          assembled.sharedDigests?.length > 0 ||
+            assembled.recalledMemories?.some((m) => m?.origin === "gma-hub") ||
+            assembled.recentRuns?.some((r) => r?.hasTaintedSource),
+        );
+        const adapter = this.adapterRegistry.selectAdapter(bot, this.cfg, statuses, {
+          triggerType: opts.triggerType,
+          interactive: Boolean(opts.interactive),
+          hasUntrustedContext: Boolean(sess?.taintedSources?.length > 0 || hasIndirectExternalContext),
+        });
+
+        if (adapter.id === "native") {
+          const nativeStatus = statuses.adapters.find((a) => a.id === "native");
+          const clis = nativeStatus?.clis || (await detectClisAsync(this.cfg));
+          if (allowFallback) {
+            const primaryInfo = clis.find((c) => c.id === bot.cliPrimary);
+            const fallbackInfo = clis.find((c) => c.id === bot.cliFallback);
+            if ((!primaryInfo?.available || !primaryInfo?.authReady) && fallbackInfo?.available && fallbackInfo?.authReady) {
+              selectedCli = bot.cliFallback;
+              cliUsed = `${bot.cliFallback} (auth-ready)`;
+              allowFallback = false;
+            }
+          }
+          try {
+            cliOut = await adapter.runTurn({
+              cfg: this.cfg,
+              bot,
+              cliId: selectedCli,
+              prompt,
+              brokerUrl,
+              runToken: sessionToken,
+              runId,
+              signal: abortController.signal,
+            });
+          } catch (primaryErr) {
+            if (allowFallback && (!sess || sess.stepSeq === 0) && !abortController.signal.aborted) {
+              cliUsed = `${bot.cliFallback} (fallback)`;
+              cliOut = await adapter.runTurn({
+                cfg: this.cfg,
+                bot,
+                cliId: bot.cliFallback,
+                prompt,
+                brokerUrl,
+                runToken: sessionToken,
+                runId,
+                signal: abortController.signal,
+              });
+            } else {
+              throw primaryErr;
+            }
+          }
         } else {
-          throw primaryErr;
+          try {
+            cliOut = await adapter.runTurn({
+              cfg: this.cfg,
+              bot,
+              cliId: selectedCli,
+              prompt,
+              brokerUrl,
+              runToken: sessionToken,
+              runId,
+              signal: abortController.signal,
+            });
+            cliUsed = `${adapter.id}:${cliOut?.provider || bot?.config?.runtime?.provider || selectedCli}`;
+          } catch (adapterErr) {
+            if (
+              adapter.id === "paseo" &&
+              requestedAdapter === "auto" &&
+              (!sess || sess.stepSeq === 0) &&
+              !abortController.signal.aborted
+            ) {
+              const nativeAdapter = this.adapterRegistry.adapters.get("native");
+              cliUsed = `${selectedCli} (paseo-fallback)`;
+              cliOut = await nativeAdapter.runTurn({
+                cfg: this.cfg,
+                bot,
+                cliId: selectedCli,
+                prompt,
+                brokerUrl,
+                runToken: sessionToken,
+                runId,
+                signal: abortController.signal,
+              });
+            } else {
+              throw adapterErr;
+            }
+          }
         }
       }
 
@@ -298,25 +389,28 @@ export class BotScheduler {
 
       const curRun = this.db.prepare(`SELECT status FROM runs WHERE id = ?`).get(runId);
       const nextStatus = curRun?.status === "waiting_approval" ? "waiting_approval" : "completed";
-      const summary =
+      const safeSummary = this._redactText(
         nextStatus === "waiting_approval"
           ? "결재함에 L2 승인 요청이 올라갔습니다."
-          : extractSummaryText(cliOut?.stdout) || "실행 완료";
+          : extractSummaryText(cliOut?.stdout) || "실행 완료",
+      ).slice(0, 500);
+      const safeFilter = this._redactText(filterOut).slice(0, 2000);
       this.db
         .prepare(`UPDATE runs SET status = ?, cli_used = ?, finished_at = ?, summary = ?, filter_output = ? WHERE id = ?`)
-        .run(nextStatus, cliUsed, new Date().toISOString(), summary.slice(0, 500), filterOut.slice(0, 2000), runId);
+        .run(nextStatus, cliUsed, new Date().toISOString(), safeSummary, safeFilter, runId);
 
       this.onEvent("run.finished", { runId, botId, status: nextStatus, dryRun });
-      return { ...this.getRun(runId), previewActions: closed?.previewActions || [] };
+      return { ...this.getRun(runId), previewActions: this._redactObj(closed?.previewActions || []) };
     } catch (err) {
       if (sessionToken) this.broker.closeRunSession(sessionToken);
       if (!dryRun) this._incrementLedger(botId, day, false, true);
+      const safeErr = this._redactText(err.message || String(err));
       this.db
         .prepare(`UPDATE runs SET status = 'failed', finished_at = ?, error = ? WHERE id = ?`)
-        .run(new Date().toISOString(), err.message || String(err), runId);
-      recordAudit(this.db, `bot:${botId}`, "RUN_FAILED", runId, { error: err.message || String(err) });
-      this.onEvent("run.failed", { runId, botId, error: err.message });
-      throw err;
+        .run(new Date().toISOString(), safeErr, runId);
+      recordAudit(this.db, `bot:${botId}`, "RUN_FAILED", runId, { error: safeErr });
+      this.onEvent("run.failed", { runId, botId, error: safeErr });
+      throw safeErr === err?.message ? err : Object.assign(new Error(safeErr), { statusCode: err?.statusCode, code: err?.code });
     } finally {
       this._activeControllers.delete(botId);
       this._inFlight.delete(botId);
@@ -402,17 +496,38 @@ export class BotScheduler {
     const enabled = opts.enabled !== undefined ? (opts.enabled ? 1 : 0) : bot.enabled ? 1 : 0;
     const killed = opts.killed !== undefined ? (opts.killed ? 1 : 0) : bot.killed ? 1 : 0;
     const finalEnabled = killed ? 0 : enabled;
-    this.db.prepare(`UPDATE bots SET enabled = ?, killed = ?, updated_at = ? WHERE id = ?`).run(
-      finalEnabled,
-      killed,
-      new Date().toISOString(),
-      botId,
-    );
+    const nowIso = new Date().toISOString();
+    if (killed === 1) {
+      this.db
+        .prepare(
+          `UPDATE bots
+           SET was_enabled_before_kill = CASE WHEN killed = 0 THEN enabled ELSE was_enabled_before_kill END,
+               killed_by = 'individual',
+               enabled = 0,
+               killed = 1,
+               updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(nowIso, botId);
+    } else if (opts.killed === false) {
+      this.db
+        .prepare(
+          `UPDATE bots SET enabled = ?, killed = 0, killed_by = '', was_enabled_before_kill = 0, updated_at = ? WHERE id = ?`,
+        )
+        .run(finalEnabled, nowIso, botId);
+    } else {
+      this.db.prepare(`UPDATE bots SET enabled = ?, killed = 0, updated_at = ? WHERE id = ?`).run(
+        finalEnabled,
+        nowIso,
+        botId,
+      );
+    }
     if (killed) {
       const ctrl = this._activeControllers.get(botId);
       if (ctrl) ctrl.abort();
       this.broker.revokeBotSessions(botId);
       this.broker.cancelBotTimers(botId);
+      Promise.resolve(this.adapterRegistry.cancelBotRuns(botId, this.cfg)).catch(() => {});
     }
     if (opts.killed === false && opts.enabled === true) {
       this._resetConsecutiveErrors(botId, localDayKey());
@@ -421,6 +536,74 @@ export class BotScheduler {
     const updated = getBot(this.db, botId);
     this.onEvent("bot.updated", updated);
     return updated;
+  }
+
+  /**
+   * Emergency global kill switch: halts all bots, revokes broker sessions, cancels countdowns,
+   * preserves pre-kill enabled status & individual kill ownership,
+   * and cascades termination to every active runtime adapter (native/paseo/hermes).
+   * @param {string} [actor]
+   */
+  async killAllBots(actor = "human") {
+    const bots = listBots(this.db);
+    this.db
+      .prepare(
+        `UPDATE bots
+         SET was_enabled_before_kill = CASE WHEN killed = 0 THEN enabled ELSE was_enabled_before_kill END,
+             killed_by = CASE WHEN killed = 0 THEN 'global' ELSE killed_by END,
+             enabled = 0,
+             killed = 1,
+             updated_at = ?`,
+      )
+      .run(new Date().toISOString());
+    for (const ctrl of this._activeControllers.values()) {
+      try {
+        ctrl.abort();
+      } catch {
+        // ignore abort failures
+      }
+    }
+    for (const b of bots) {
+      this.broker.revokeBotSessions(b.id);
+      this.broker.cancelBotTimers(b.id);
+    }
+    const adapterResults = await this.adapterRegistry.cancelAllRuns(this.cfg);
+    recordAudit(this.db, actor, "GLOBAL_KILL_SWITCH", "all", {
+      botCount: bots.length,
+      adapterResults,
+    });
+    this.onEvent("kernel.killed_all", { botCount: bots.length, actor, adapterResults });
+    return { killedBots: bots.length, adapterResults };
+  }
+
+  /**
+   * Release global kill switch cleanly, restoring ONLY bots halted by `global` kill
+   * while leaving individually killed bots halted, and resetting error circuit breakers.
+   * @param {string} [actor]
+   */
+  reviveAllBots(actor = "human") {
+    const killedRows = this.db
+      .prepare(`SELECT id, was_enabled_before_kill FROM bots WHERE killed = 1 AND killed_by = 'global'`)
+      .all();
+    const nowIso = new Date().toISOString();
+    const day = localDayKey();
+    let revivedBots = 0;
+    let reenabledBots = 0;
+    const updStmt = this.db.prepare(
+      `UPDATE bots SET killed = 0, killed_by = '', enabled = ?, was_enabled_before_kill = 0, consecutive_errors = 0, updated_at = ? WHERE id = ? AND killed = 1 AND killed_by = 'global'`,
+    );
+    for (const row of killedRows) {
+      const nextEnabled = row.was_enabled_before_kill ? 1 : 0;
+      const res = updStmt.run(nextEnabled, nowIso, row.id);
+      if (res.changes > 0) {
+        revivedBots += 1;
+        if (nextEnabled) reenabledBots += 1;
+        this._resetConsecutiveErrors(row.id, day);
+      }
+    }
+    recordAudit(this.db, actor, "GLOBAL_KILL_RELEASED", "all", { revivedBots, reenabledBots });
+    this.onEvent("kernel.revived_all", { revivedBots, reenabledBots, actor });
+    return { revivedBots, reenabledBots };
   }
 
   getRun(runId) {
@@ -435,8 +618,8 @@ export class BotScheduler {
         capability: s.capability,
         level: s.level,
         status: s.status,
-        input: JSON.parse(s.input_json),
-        output: JSON.parse(s.output_json),
+        input: this._redactObj(JSON.parse(s.input_json)),
+        output: this._redactObj(JSON.parse(s.output_json)),
         tainted: Boolean(s.tainted),
         createdAt: s.created_at,
       }));
@@ -449,13 +632,23 @@ export class BotScheduler {
       cliUsed: r.cli_used,
       startedAt: r.started_at,
       finishedAt: r.finished_at,
-      summary: r.summary,
-      filterOutput: r.filter_output,
-      recalledMemories: safeParseJson(r.recalled_memory_ids_json, []),
-      contextSummary: safeParseJson(r.context_summary_json, {}),
-      error: r.error,
+      summary: this._redactText(r.summary),
+      filterOutput: this._redactText(r.filter_output),
+      taintedSources: this._redactObj(safeParseJson(r.tainted_sources_json, [])),
+      recalledMemories: this._redactObj(safeParseJson(r.recalled_memory_ids_json, [])),
+      contextSummary: this._redactObj(safeParseJson(r.context_summary_json, {})),
+      error: r.error === null || r.error === undefined ? r.error : this._redactText(r.error),
       steps,
     };
+  }
+
+  _redactObj(val) {
+    return this.broker?.vault ? this.broker.vault.redactOutput(val) : val;
+  }
+
+  _redactText(raw) {
+    const s = String(raw ?? "");
+    return this.broker?.vault ? String(this.broker.vault.redactOutput(s)) : s;
   }
 
   _insertRun(id, botId, triggerType, dryRun, status, cliUsed, startedAt, finishedAt, summary, filterOut, error, continueOnApprove = null) {
@@ -473,10 +666,10 @@ export class BotScheduler {
         cliUsed,
         startedAt,
         finishedAt,
-        summary,
-        filterOut,
+        this._redactText(summary),
+        this._redactText(filterOut),
         continueOnApprove ? JSON.stringify(continueOnApprove) : null,
-        error,
+        error === null || error === undefined ? error : this._redactText(error),
       );
   }
 
@@ -522,6 +715,11 @@ function runFilterScript(cmdPath, args, cfg, signal, bot = null) {
   const runner = ext === ".py" ? "/usr/bin/python3" : ext === ".mjs" ? process.execPath : "/bin/sh";
   const runnerArgs = ext === ".py" || ext === ".mjs" ? [resolved, ...args] : [resolved, ...args];
   const safeEnv = buildSanitizedCliEnv(cfg, {
+    MYBEE_DATA_DIR: cfg.dataDir,
+    MYBEE_WORKSPACE_ROOT: cfg.workspaceRoot,
+    MYBEE_FILTER_STATE_NAME: bot?.id || "default",
+    MYBEE_FILTER_FEED_URLS: Array.isArray(bot?.config?.allowedFeedUrls) ? bot.config.allowedFeedUrls.join(",") : "",
+    // Keep legacy filter env vars so existing custom filters continue working unchanged
     AGENT_KERNEL_DATA_DIR: cfg.dataDir,
     AGENT_KERNEL_WORKSPACE_ROOT: cfg.workspaceRoot,
     AGENT_KERNEL_FILTER_STATE_NAME: bot?.id || "default",

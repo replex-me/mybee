@@ -118,74 +118,132 @@ export function evaluatePolicy({ db, bot, capabilityMeta, payload, riskSignals =
 }
 
 /**
- * Promote a narrow per-bot L1 trust rule after user explicit approval on an L2 ticket.
- * Refuses wildcards (`*`), L3/destructive local delete, empty conditions, and untrusted inputs.
- * @param {import('node:sqlite').DatabaseSync} db
- * @param {{ botId: string, capability: string, condition: object, ticketId?: string|null, capabilityMeta: object, expiresInDays?: number }} params
- * @returns {object}
+ * Validate optional L1 trust-promotion lease duration in hours (1..8760 = 1 year max).
+ * Rejects non-finite, zero/negative, or >8760 values consistently with HTTP 400.
+ * @param {unknown} rawHours
+ * @returns {number | undefined}
  */
-export function promoteTrustRule(db, { botId, capability, condition, ticketId = null, capabilityMeta, expiresInDays = 30 }) {
+export function normalizePromoteHours(rawHours) {
+  if (rawHours === undefined || rawHours === null || rawHours === "") return undefined;
+  const hrs = Number(rawHours);
+  if (!Number.isFinite(hrs) || hrs <= 0 || hrs > 8760) {
+    throw policyErr(400, `Invalid promoteHours/expiresInHours (must be 1..8760): ${rawHours}`);
+  }
+  return Math.max(1, Math.round(hrs));
+}
+
+/**
+ * Validate narrow trust promotion conditions and expiry cleanly BEFORE countdown or side-effect execution.
+ * Throws policy errors with explicit HTTP 400/403 status codes.
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {{ botId: string, capability: string, condition: object, ticketId?: string|null, payloadOverride?: object|null, capabilityMeta: object, expiresInDays?: number, expiresInHours?: number }} params
+ * @returns {{ sanitized: object, expiresAt: string }}
+ */
+export function validatePromoteSpec(
+  db,
+  { botId, capability, condition, ticketId = null, payloadOverride = null, capabilityMeta, expiresInDays = 30, expiresInHours = undefined },
+) {
   if (!botId || botId === "*") {
-    throw new Error("Trust promotion must target a specific botId (wildcard '*' is forbidden).");
+    throw policyErr(400, "Trust promotion must target a specific botId (wildcard '*' is forbidden).");
   }
   if (!capabilityMeta || capabilityMeta.defaultLevel === "L3" || capabilityMeta.hardLocked) {
-    throw new Error(`Cannot promote trust rule for hard-locked capability: ${capability}`);
+    throw policyErr(403, `Cannot promote trust rule for hard-locked capability: ${capability}`);
   }
   if (capabilityMeta.name === "files.delete") {
-    throw new Error("Irreversible file deletion cannot be promoted to automatic L1.");
+    throw policyErr(403, "Irreversible file deletion cannot be promoted to automatic L1.");
   }
   if (!condition || typeof condition !== "object" || Object.keys(condition).length === 0) {
-    throw new Error("Trust promotion requires a concrete narrow condition.");
+    throw policyErr(400, "Trust promotion requires a concrete narrow condition.");
   }
+
+  const normHours = normalizePromoteHours(expiresInHours);
 
   const sanitized = {};
   if (capability === "mail.send") {
     if (typeof condition.toEmail === "string" && condition.toEmail.trim()) {
-      sanitized.toEmail = normalizeSingleEmail(condition.toEmail);
+      try {
+        sanitized.toEmail = normalizeSingleEmail(condition.toEmail);
+      } catch (err) {
+        throw policyErr(400, err.message);
+      }
     } else if (typeof condition.toDomain === "string" && condition.toDomain.trim()) {
       const dom = condition.toDomain.trim().toLowerCase();
-      if (!DOMAIN_RE.test(dom)) throw new Error(`Invalid toDomain condition: ${condition.toDomain}`);
+      if (!DOMAIN_RE.test(dom)) throw policyErr(400, `Invalid toDomain condition: ${condition.toDomain}`);
       sanitized.toDomain = dom;
     } else {
-      throw new Error("mail.send trust promotion requires toEmail or toDomain.");
+      throw policyErr(400, "mail.send trust promotion requires toEmail or toDomain.");
     }
   } else if (capability.startsWith("files.")) {
-    if (typeof condition.pathPrefix === "string" && condition.pathPrefix.trim()) {
-      sanitized.pathPrefix = normalizeRelPrefix(condition.pathPrefix);
-    }
-    if (typeof condition.toPrefix === "string" && condition.toPrefix.trim()) {
-      sanitized.toPrefix = normalizeRelPrefix(condition.toPrefix);
+    try {
+      if (typeof condition.pathPrefix === "string" && condition.pathPrefix.trim()) {
+        sanitized.pathPrefix = normalizeRelPrefix(condition.pathPrefix);
+      }
+      if (typeof condition.toPrefix === "string" && condition.toPrefix.trim()) {
+        sanitized.toPrefix = normalizeRelPrefix(condition.toPrefix);
+      }
+    } catch (err) {
+      throw policyErr(400, err.message);
     }
     if (Object.keys(sanitized).length === 0) {
-      throw new Error("files.* trust promotion requires normalized pathPrefix/toPrefix.");
+      throw policyErr(400, "files.* trust promotion requires normalized pathPrefix/toPrefix.");
     }
   } else if (capability === "system.restart_service") {
     if (typeof condition.kind === "string" && SERVICE_NAME_RE.test(condition.kind.trim())) {
       sanitized.kind = condition.kind.trim();
     } else {
-      throw new Error("system.restart_service trust promotion requires a valid service name in 'kind'.");
+      throw policyErr(400, "system.restart_service trust promotion requires a valid service name in 'kind'.");
     }
   } else {
-    throw new Error(`Trust promotion is not supported for capability: ${capability}`);
+    throw policyErr(403, `Trust promotion is not supported for capability: ${capability}`);
   }
 
+  let targetPayload = payloadOverride && typeof payloadOverride === "object" ? payloadOverride : null;
   if (ticketId) {
     const tRow = db
       .prepare(`SELECT id, bot_id, capability, raw_payload_json, edited_payload_json FROM action_tickets WHERE id = ?`)
       .get(ticketId);
     if (!tRow || tRow.bot_id !== botId || tRow.capability !== capability) {
-      throw new Error("ticketId does not match promoted botId/capability.");
+      throw policyErr(400, "ticketId does not match promoted botId/capability.");
     }
-    const payload = safeJson(tRow.edited_payload_json || tRow.raw_payload_json, {});
-    if (!matchesCondition(sanitized, payload)) {
-      throw new Error("Promoted trust condition does not match the originating ticket payload.");
+    if (!targetPayload) {
+      targetPayload = safeJson(tRow.edited_payload_json || tRow.raw_payload_json, {});
     }
   }
+  if (targetPayload && !matchesCondition(sanitized, targetPayload)) {
+    throw policyErr(400, "Promoted trust condition does not match the ticket payload.");
+  }
+
+  let expiresAt;
+  if (normHours !== undefined) {
+    expiresAt = new Date(Date.now() + normHours * 3600 * 1000).toISOString();
+  } else {
+    const days = Math.max(1, Math.min(365, Number(expiresInDays) || 30));
+    expiresAt = new Date(Date.now() + days * 86400 * 1000).toISOString();
+  }
+
+  return { sanitized, expiresAt };
+}
+
+/**
+ * Promote a narrow per-bot L1 trust rule after user explicit approval on an L2 ticket.
+ * Refuses wildcards (`*`), L3/destructive local delete, empty conditions, and untrusted inputs.
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {{ botId: string, capability: string, condition: object, ticketId?: string|null, capabilityMeta: object, expiresInDays?: number, expiresInHours?: number }} params
+ * @returns {object}
+ */
+export function promoteTrustRule(db, { botId, capability, condition, ticketId = null, capabilityMeta, expiresInDays = 30, expiresInHours = undefined }) {
+  const { sanitized, expiresAt } = validatePromoteSpec(db, {
+    botId,
+    capability,
+    condition,
+    ticketId,
+    capabilityMeta,
+    expiresInDays,
+    expiresInHours,
+  });
 
   const id = crypto.randomUUID();
   const now = new Date().toISOString();
-  const days = Math.max(1, Math.min(365, Number(expiresInDays) || 30));
-  const expiresAt = new Date(Date.now() + days * 86400 * 1000).toISOString();
 
   db.prepare(
     `INSERT INTO policy_rules (id, bot_id, capability, level, match_condition_json, promoted_from_ticket_id, enabled, created_at, expires_at)
@@ -334,6 +392,18 @@ export function revokePolicyRule(db, ruleId, actor = "human") {
 }
 
 /**
+ * Revoke (disable) all active L1 promoted trust rules atomically with audit logging.
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {string} [actor]
+ * @returns {{ revokedCount: number }}
+ */
+export function revokeAllPolicyRules(db, actor = "human") {
+  const upd = db.prepare(`UPDATE policy_rules SET enabled = 0 WHERE enabled = 1`).run();
+  recordAudit(db, actor, "POLICY_ALL_RULES_REVOKED", "all", { revokedCount: upd.changes });
+  return { revokedCount: upd.changes };
+}
+
+/**
  * Adjust a bot's per-capability policy level (`L0`..`L3`) strictly monotonically:
  * refuses unlocking L3 capabilities or downgrading below `capabilityMeta.defaultLevel`,
  * and refuses adding capabilities that were not declared on the bot (fail-closed allowlist).
@@ -371,11 +441,20 @@ export function updateBotCapabilityLevel(db, { botId, capability, level, registr
   capLevels[capability] = targetLevel;
   cfg.capabilityLevels = capLevels;
 
+  const nowIso = new Date().toISOString();
   db.prepare(`UPDATE bots SET config_json = ?, updated_at = ? WHERE id = ?`).run(
     JSON.stringify(cfg),
-    new Date().toISOString(),
+    nowIso,
     botId,
   );
+  db.prepare(
+    `INSERT INTO bot_capability_overrides (bot_id, capability, level, actor, updated_at)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(bot_id, capability) DO UPDATE SET
+       level = excluded.level,
+       actor = excluded.actor,
+       updated_at = excluded.updated_at`,
+  ).run(botId, capability, targetLevel, actor, nowIso);
   recordAudit(db, actor, "BOT_CAPABILITY_LEVEL_UPDATED", botId, {
     capability,
     prevLevel,

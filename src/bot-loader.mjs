@@ -71,6 +71,11 @@ export function upsertBotDefinition(db, bot) {
     });
   }
 
+  const mergedConfig = {
+    ...bot.config,
+    capabilityLevels: applyCapabilityOverrides(db, bot.id, { ...(bot.config?.capabilityLevels || {}) }),
+  };
+
   db.prepare(
     `INSERT INTO bots (
       id, name, role, cli_primary, cli_fallback, schedule, filter_cmd,
@@ -114,10 +119,36 @@ export function upsertBotDefinition(db, bot) {
     enabledVal,
     killedVal,
     bot.prerequisite,
-    JSON.stringify(bot.config),
+    JSON.stringify(mergedConfig),
     bot.configSha256,
     now,
   );
+}
+
+/**
+ * Apply persistent operator capability tightenings monotonically over declared bot capabilities.
+ * Never introduces capabilities absent from `capLevels` (fail-closed allowlist).
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {string} botId
+ * @param {Record<string, string>} capLevels
+ * @returns {Record<string, string>}
+ */
+export function applyCapabilityOverrides(db, botId, capLevels) {
+  const out = { ...(capLevels || {}) };
+  try {
+    const rows = db.prepare(`SELECT capability, level FROM bot_capability_overrides WHERE bot_id = ?`).all(botId);
+    for (const ov of rows) {
+      if (!Object.hasOwn(out, ov.capability)) continue;
+      const curIdx = LEVELS.indexOf(String(out[ov.capability]).toUpperCase());
+      const ovIdx = LEVELS.indexOf(String(ov.level).toUpperCase());
+      if (ovIdx > curIdx && ovIdx !== -1) {
+        out[ov.capability] = LEVELS[ovIdx];
+      }
+    }
+  } catch {
+    // Graceful fallback if overrides table is not initialized yet
+  }
+  return out;
 }
 
 /**
@@ -130,6 +161,8 @@ export function getBot(db, id) {
   if (!r) return null;
   const day = localDayKey();
   const ledger = db.prepare(`SELECT cli_runs, tool_calls, consecutive_errors FROM budget_ledger WHERE bot_id = ? AND day = ?`).get(id, day);
+  const parsedCfg = JSON.parse(r.config_json || "{}");
+  parsedCfg.capabilityLevels = applyCapabilityOverrides(db, id, parsedCfg.capabilityLevels || {});
   return {
     id: r.id,
     name: r.name,
@@ -148,7 +181,7 @@ export function getBot(db, id) {
     enabled: Boolean(r.enabled),
     killed: Boolean(r.killed),
     prerequisite: r.prerequisite,
-    config: JSON.parse(r.config_json || "{}"),
+    config: parsedCfg,
     todayUsage: {
       cliRuns: ledger?.cli_runs || 0,
       toolCalls: ledger?.tool_calls || 0,
@@ -247,6 +280,21 @@ function normalizeBotSpec(spec, sourcePath, workspaceRoot = "") {
     ? (spec.trigger?.allowed_domains || spec.allowedFeedDomains).map((d) => String(d).toLowerCase())
     : [];
 
+  let runtimeSpec = null;
+  if (spec.runtime && typeof spec.runtime === "object") {
+    const adapter = String(spec.runtime.adapter || "native").trim().toLowerCase();
+    if (!["native", "paseo", "hermes", "auto"].includes(adapter)) {
+      throw new Error(`Invalid runtime.adapter '${adapter}' in ${sourcePath}`);
+    }
+    runtimeSpec = {
+      adapter,
+      provider: spec.runtime.provider ? String(spec.runtime.provider).trim() : "",
+      workspace: spec.runtime.workspace ? String(spec.runtime.workspace).trim() : "",
+      host: spec.runtime.host ? String(spec.runtime.host).trim() : "",
+      interactive: Boolean(spec.runtime.interactive),
+    };
+  }
+
   const config = {
     promptTemplate: String(spec.prompt || spec.promptTemplate || ""),
     filterArgs: Array.isArray(spec.trigger?.args) ? spec.trigger.args : [],
@@ -255,6 +303,7 @@ function normalizeBotSpec(spec, sourcePath, workspaceRoot = "") {
     allowedFeedDomains,
     continueOnApprove: spec.continue_on_approve || spec.continueOnApprove || null,
     dryRunSample: spec.dryRunSample || null,
+    runtime: runtimeSpec,
     sourcePath,
   };
 

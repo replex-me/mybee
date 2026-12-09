@@ -3,11 +3,12 @@ import { createDigestCapabilities } from "./digest.mjs";
 import { createFileCapabilities } from "./files.mjs";
 import { createMailCapabilities } from "./mail.mjs";
 import { createMemoryContextCapabilities } from "./memory-context.mjs";
+import { createPaseoBrowserCapabilities } from "./paseo-browser.mjs";
 import { createSystemCapabilities } from "./system-ops.mjs";
 import { createWebCapabilities } from "./web-watch.mjs";
 
 /**
- * Build the central Capability Registry combining all domain tool modules.
+ * Build the central Capability Registry combining all domain tool modules and declarative capabilities.
  * @param {object} [opts]
  * @returns {Map<string, object>}
  */
@@ -16,10 +17,12 @@ export function buildCapabilityRegistry(opts = {}) {
     ...createSystemCapabilities(),
     ...createWebCapabilities(opts),
     ...createFileCapabilities(),
-    ...createMailCapabilities(),
+    ...createMailCapabilities(opts),
     ...createDigestCapabilities(),
-    ...createCalendarCapabilities(),
+    ...createCalendarCapabilities(opts),
     ...createMemoryContextCapabilities(),
+    ...createPaseoBrowserCapabilities(opts),
+    ...(Array.isArray(opts.extraCapabilities) ? opts.extraCapabilities : []),
   ];
   const map = new Map();
   for (const cap of all) {

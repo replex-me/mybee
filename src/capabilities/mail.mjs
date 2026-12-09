@@ -1,8 +1,16 @@
 import fs from "node:fs";
-import path from "node:path";
 import { readBoundedFileNoFollow, resolveConfinedPath, writeFileNoFollow } from "./files.mjs";
+import {
+  listUnreadViaGws,
+  listUnreadViaHimalaya,
+  sanitizeHeaderSingleLine,
+  selectMailDriver,
+  sendMailViaGws,
+  sendMailViaHimalaya,
+} from "./mail-drivers.mjs";
 
-const STRICT_EMAIL_RE = /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/;
+const STRICT_EMAIL_RE =
+  /^[A-Za-z0-9][A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]*@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+$/;
 const DISALLOWED_CTRL_BIDI_RE = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/;
 
 /**
@@ -35,10 +43,10 @@ export function normalizeSingleEmail(raw) {
 
 /**
  * Create Mail capabilities with explicit L0/L1/L2/L3 policy tiers.
- * Reads mail queue from workspace `inbox/mail-queue.json` when external IMAP isn't attached,
- * saves reversible drafts/labels in L1, requires human approval (L2) for send, and permanently blocks L3 purge.
+ * Supports `gws` (Gmail), `himalaya` (IMAP/SMTP), Resend API, or local workspace queue/outbox fallback.
+ * @param {{ execFileFn?: Function, resolveBinFn?: Function }} [opts]
  */
-export function createMailCapabilities() {
+export function createMailCapabilities(opts = {}) {
   const queuePath = (ctx) =>
     resolveConfinedPath(ctx.cfg.workspaceRoot, "inbox/mail-queue.json", {
       mustExist: false,
@@ -75,12 +83,33 @@ export function createMailCapabilities() {
         properties: { limit: { type: "integer", minimum: 1, maximum: 25, description: "최대 조회 건수" } },
       },
       execute: async (input, ctx) => {
+        const limit = Math.max(1, Math.min(25, Number(input?.limit || 10)));
+        if (!ctx.disableLiveMail) {
+          const drv = selectMailDriver(ctx.cfg, opts);
+          if (drv === "gws") {
+            const rawMsgs = await listUnreadViaGws({ cfg: ctx.cfg, limit, ...opts });
+            const messages = ctx.vault ? ctx.vault.redactOutput(rawMsgs) : rawMsgs;
+            return {
+              data: { driver: "gws", count: messages.length, messages },
+              taintExcerpt: messages.map((m) => `${m.from || ""} ${m.subject || ""} ${m.snippet || ""}`).join("\n").slice(0, 16384),
+              summary: `Gmail(gws) 미열람 메일 ${messages.length}건 조회`,
+            };
+          }
+          if (drv === "himalaya") {
+            const rawMsgs = await listUnreadViaHimalaya({ cfg: ctx.cfg, limit, ...opts });
+            const messages = ctx.vault ? ctx.vault.redactOutput(rawMsgs) : rawMsgs;
+            return {
+              data: { driver: "himalaya", count: messages.length, messages },
+              taintExcerpt: messages.map((m) => `${m.from || ""} ${m.subject || ""}`).join("\n").slice(0, 16384),
+              summary: `Himalaya(IMAP) 메일 ${messages.length}건 조회`,
+            };
+          }
+        }
         const qp = queuePath(ctx);
         const items = fs.lstatSync(qp, { throwIfNoEntry: false }) ? JSON.parse(readBoundedFileNoFollow(qp, 262144).text) : [];
-        const limit = Math.max(1, Math.min(25, Number(input?.limit || 10)));
         const subset = Array.isArray(items) ? items.slice(0, limit) : [];
         return {
-          data: { count: subset.length, messages: subset },
+          data: { driver: "local", count: subset.length, messages: subset },
           taintExcerpt: subset.map((m) => `${m.from || ""} ${m.subject || ""} ${m.body || ""}`).join("\n").slice(0, 16384),
           summary: `미열람 메일 ${subset.length}건 조회`,
         };
@@ -192,17 +221,30 @@ export function createMailCapabilities() {
       },
       execute: async (input, ctx) => {
         const safeTo = normalizeSingleEmail(input.to);
+        const safeSubject = sanitizeHeaderSingleLine(input.subject, "subject");
         const resendKey = ctx.vault.getSecret("mail.resend_api_key");
-        const fromAddr = ctx.vault.getSecret("mail.from_address") || "noreply@localhost.invalid";
+        const fromAddrRaw = ctx.vault.getSecret("mail.from_address") || "noreply@localhost.invalid";
+        const fromAddr = fromAddrRaw === "noreply@localhost.invalid" ? fromAddrRaw : normalizeSingleEmail(fromAddrRaw);
+        const activeDriver = ctx.disableLiveMail ? "local" : selectMailDriver(ctx.cfg, opts);
         let sent = false;
         let deliveryMode = "local_outbox_only";
         let remoteId = null;
 
         if (resendKey && ctx.mailTransport) {
-          const resp = await ctx.mailTransport({ resendKey, from: fromAddr, to: safeTo, subject: input.subject, body: input.body });
+          const resp = await ctx.mailTransport({ resendKey, from: fromAddr, to: safeTo, subject: safeSubject, body: input.body });
           sent = true;
           deliveryMode = "remote_api";
           remoteId = resp?.id || "sent";
+        } else if (activeDriver === "gws") {
+          const gwsOut = await sendMailViaGws({ cfg: ctx.cfg, to: safeTo, subject: safeSubject, body: input.body, ...opts });
+          sent = true;
+          deliveryMode = "gws_cli";
+          remoteId = gwsOut.remoteId;
+        } else if (activeDriver === "himalaya") {
+          const himOut = await sendMailViaHimalaya({ cfg: ctx.cfg, from: fromAddr, to: safeTo, subject: safeSubject, body: input.body, ...opts });
+          sent = true;
+          deliveryMode = "himalaya_cli";
+          remoteId = himOut.remoteId;
         } else if (resendKey && !ctx.disableLiveMail) {
           const resp = await fetch("https://api.resend.com/emails", {
             method: "POST",
@@ -213,7 +255,7 @@ export function createMailCapabilities() {
             body: JSON.stringify({
               from: fromAddr,
               to: [safeTo],
-              subject: String(input.subject),
+              subject: safeSubject,
               text: String(input.body),
             }),
             signal: AbortSignal.timeout(8000),
@@ -234,7 +276,7 @@ export function createMailCapabilities() {
           JSON.stringify(
             {
               to: safeTo,
-              subject: input.subject,
+              subject: safeSubject,
               body: input.body,
               sent,
               deliveryMode,
@@ -247,10 +289,10 @@ export function createMailCapabilities() {
         );
 
         return {
-          data: { sent, deliveryMode, remoteId, to: safeTo, subject: input.subject },
+          data: { sent, deliveryMode, remoteId, to: safeTo, subject: safeSubject },
           summary: sent
-            ? `메일 발송 (${deliveryMode}): ${safeTo} — ${input.subject}`
-            : `로컬 발송 기록 저장 (외부 메일 미연결 — 실제 미발송): ${safeTo} — ${input.subject}`,
+            ? `메일 발송 (${deliveryMode}): ${safeTo} — ${safeSubject}`
+            : `로컬 발송 기록 저장 (외부 메일 미연결 — 실제 미발송): ${safeTo} — ${safeSubject}`,
         };
       },
     },

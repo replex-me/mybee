@@ -208,7 +208,7 @@ function singlePinnedRequest(url, pinnedIp, family, signal) {
         servername: url.protocol === "https:" ? url.hostname : undefined,
         headers: {
           Host: url.host,
-          "User-Agent": "local-agent-kernel/0.1 (+https://github.com/replex-me)",
+          "User-Agent": "mybee/0.1 (+https://github.com/replex-me/mybee)",
           Accept: "application/rss+xml, application/atom+xml, application/xml, text/plain, text/html",
         },
         timeout: TIMEOUT_MS,

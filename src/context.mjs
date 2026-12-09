@@ -1,4 +1,4 @@
-import { localDayKey } from "./config.mjs";
+import { localDayStartIso } from "./config.mjs";
 
 const CTRL_BIDI_RE = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g;
 const KO_WEEKDAYS = ["일", "월", "화", "수", "목", "금", "토"];
@@ -53,7 +53,7 @@ export class ContextAssembler {
 
     const recentRuns = db
       .prepare(
-        `SELECT id, trigger_type, status, started_at, finished_at, summary, error
+        `SELECT id, trigger_type, status, started_at, finished_at, summary, error, tainted_sources_json
          FROM runs
          WHERE bot_id = ? AND id != ? AND status != 'filtered_noop'
          ORDER BY started_at DESC
@@ -66,6 +66,7 @@ export class ContextAssembler {
         status: r.status,
         at: r.finished_at || r.started_at,
         summary: sanitizeShort(r.error || r.summary || r.status, 140),
+        hasTaintedSource: hasNonEmptyJsonArray(r.tainted_sources_json),
       }));
 
     const recentDecisions = db
@@ -86,7 +87,7 @@ export class ContextAssembler {
         reason: sanitizeShort(t.decision_reason || "", 110),
       }));
 
-    const todayStart = `${localDayKey(now)}T00:00:00`;
+    const todayStart = localDayStartIso(now);
     const sharedDigests = db
       .prepare(
         `SELECT bot_id, digest_slot, title, summary_md, created_at
@@ -238,4 +239,14 @@ function formatShortClock(iso) {
 
 function sanitizeShort(raw, maxLen) {
   return String(raw || "").replace(CTRL_BIDI_RE, " ").replace(/\s+/g, " ").trim().slice(0, maxLen);
+}
+
+function hasNonEmptyJsonArray(raw) {
+  if (!raw) return false;
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) && parsed.length > 0;
+  } catch {
+    return false;
+  }
 }

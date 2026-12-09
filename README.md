@@ -1,31 +1,40 @@
-# local-agent-kernel
+# MyBee
 
-> **내 PC·홈서버에 이미 설치·로그인해 둔 CLI(`claude`, `codex`, `gemini`, `ollama`)를 그대로 연결해 안전하게 굴리는 자립형 로컬 봇 운영 커널**
+> **내 PC·홈서버에 이미 설치·로그인해 둔 AI CLI(`claude`, `codex`, `gemini`, `ollama`)를 하나의 안전한 제어 평면으로 묶어 24시간 운영하는 로컬 에이전트 커널**
 
 모델의 능력이 커져도 사용자의 실제 맥락과 기준·반례를 저절로 알아차리지는 못합니다.  
-`local-agent-kernel`은 **외부 의존성 0개(`dependencies: {}`)**, **내장 `node:sqlite` WAL**, **L0–L3 권한 사다리**, **Blind Vault**, **상황 맥락 조립(`ContextAssembler`)**, **근거 기반 기억(`GMA`)**을 하나로 묶은 오픈소스 로컬 에이전트 커널입니다.
+**MyBee**는 **외부 npm 의존성 0개(`dependencies: {}`)**, **내장 `node:sqlite` WAL**, **L0–L3 권한 사다리**, **Blind Vault**, **상황 맥락 조립(`ContextAssembler`)**, **근거 기반 기억(`GMA`)**을 하나로 통합한 오픈소스 로컬 에이전트 컨트롤 플레인 및 Capability Broker입니다.
 
 ---
 
-## 왜 만들었나 (핵심 설계 원칙)
+## 핵심 아키텍처 및 기능
 
-1. **기존 CLI 구독/로컬 모델 그대로 재사용**  
-   별도 API 과금 래퍼를 강제하지 않고, 내 PC·서버의 `claude`, `codex`, `gemini`, `ollama`를 감지해 격리된 샌드박스 환경(셸/무관 MCP 차단, `/broker/mcp` 단일 경로)으로 실행합니다.
-2. **0원 1차 필터 + 예산 가드**  
+1. **봉인된 기본 실행 정본 + 선택적 어댑터 (`Native` / `Paseo` / `Hermes`)**  
+   무인 `cron`·메신저 `gateway:*`·자동 후속 실행 `continuation`·`mcp` 및 외부 오염 입력(`hasUntrustedContext`)이 포함된 실행은 `runtime.adapter` 설정과 무관하게 **항상 `cli-runner.mjs` 봉인 실행(셸 차단 `claude --tools "" --strict-mcp-config`, `codex shell_tool=false -s read-only`, `/broker/mcp` 단일 경로)**으로 고정됩니다. 사람이 감시하며 오염되지 않은 대화형 실행(`manual`, `command`)에 한해 읽기·분석·계획은 `Paseo`(`claude --mode plan`, 빈 `0700` `--cwd` 격리, `run --no-wait`→`wait` status 검사→`stop`/`logs`, 토큰 argv 비노출), 멀티 메신저 입출력 및 로컬 루프백 모델은 `Hermes`(실험적 계약)로 선택 연결할 수 있습니다([상세 아키텍처](./docs/architecture-paseo-hermes.md), [Control Plane 매트릭스](./docs/control-plane-matrix.md)).
+   - *CLI 지원 범위*: Native는 `claude`·`codex`에서 `/broker/mcp` 전체 도구를 지원하고, `ollama`는 텍스트 프롬프트 전용, `gemini`는 설치 감지를 지원합니다. Paseo는 현재 `claude` `--mode plan`만 허용합니다.
+2. **단일 Control Plane 웹 콘솔 (`Zero-XSS` · `strict CSP`)**  
+   - **Editorial Daylight / 다크 모드 + 접이식 사이드바 레일 + `⌘K` 빠른 이동**
+   - **홈 결재 대기함 & 인라인 요청 입력기**: 봇 선택, Dry-Run, 바로 실행(`POST /api/command`)
+   - **분할 워크스페이스**: 왼쪽 실행 과정(`steps`)·회상 기억 근거(`recalledMemories`)·비신뢰 출처(`taintedSources`), 오른쪽 작업 캔버스(메일 `Edit-in-Place`·비밀 마스킹 확인·`browser.paseo_handoff`·일정 제안·일반 L2 카드·거절 반례 기록)
+   - **브리핑 모달 + ₩0 필터 깔때기 + 1클릭 Undo**: 실제 DB 집계 기반 절감 지표와 1클릭 되돌리기
+   - **루틴 · 기억(GMA) · 2단 설정 모달**: 최근 7회 결과 점, 정책 단방향 잠금, 기억 4탭(`전체`/`사용 중`/`새로 확인`/`충돌`) 양자 해소·후보 격리 채택·직전 자동 학습 되돌리기, 메신저 웹훅/L1 승격 임대 관리·실시간 `doctor`
+   - **전역 비상 정지 Top Bar + 2단계 해제 & 전역 5초 유예 바 + `Esc` 취소**: 기존 비활성/개별 정지 봇 상태를 보존한 채 일괄 정지 및 재가동
+3. **메일·캘린더 듀얼 드라이버 (`gws` + `himalaya`) · 선언형 정책 관문 · 공유 브라우저**  
+   - **메일/캘린더**: `gws`(Google Workspace Gmail/Calendar — 메일 발송은 `0600` RFC 5322 `--upload`, 기타 인자 `--flag=value`)와 `himalaya`(IMAP/SMTP — 원본 RFC 5322 `message send` + `<#part` MML 첨부 차단, L2 결재 카드 경고) 및 로컬 outbox/calendar 폴백을 지원합니다.
+   - **정책 관문 & 브라우저**: 외부 CLI(`Restricted CLI`)·외부 MCP(`Upstream MCP Proxy`, 미선언 L3 차단·기본 SSRF 검사·오류 마스킹)와 Paseo 공유 브라우저 인계(`browser.paseo_handoff`, CAPTCHA/결제 L2 멈춤)를 Broker 뒤로 통합했습니다.
+4. **0원 1차 필터 + 예산 가드**  
    상태 변화가 없으면 Stage-1 필터(`filter.mjs`)가 `NO_REPLY`를 반환해 LLM 호출·토큰 비용 `0원`으로 끝냅니다. 일일 호출 상한(`daily_run_cap`)과 연속 오류 서킷 브레이커(`max_consecutive_errors`)로 폭주를 막습니다.
-3. **Blind Credential Vault (`age` 암호화 + Keychain)**  
-   메일·API 비밀 키는 CLI 프로세스 환경에 단 1바이트도 들어가지 않습니다. 실제 실행 순간에만 Broker가 복호화해 주입하고, 출력에서 원문/URL인코딩/Base64를 자동 마스킹합니다.
-4. **L0–L3 권한 사다리 + 1초 결재함**
+5. **Blind Credential Vault (`age` 암호화 + macOS Keychain)**  
+   메일·API 비밀 키는 CLI 프로세스 환경에 단 1바이트도 들어가지 않습니다. 실제 실행 순간에만 Broker가 복호화해 주입하고, 출력·DB 저장 요약·HTTP/MCP 오류 메시지에서 원문/URL인코딩/Base64를 자동 마스킹합니다.
+6. **L0–L3 권한 사다리 + 1초 결재함**
    - `L0` (조회·기억 회상): 자동 실행
    - `L1` (가역 쓰기·노트·브리핑): 자동 실행 + `undo_log` 기반 **1클릭 Undo**
-   - `L2` (메일 발송·파일 삭제·서비스 재시작·일정 제안): 실행 즉시 멈추고 **결재함(Inbox) 2계층 카드** 생성 → 카드 안에서 직접 수정(`Edit-in-Place`) + **5초 취소 유예** + 승인 시 **LLM 재호출 없는 결정론 실행**
+   - `L2` (메일 발송·파일 삭제·서비스 재시작·일정 제안·브라우저 인계): 실행 즉시 멈추고 결재 카드 생성 → 카드 안에서 직접 수정(`Edit-in-Place`) + **5초 취소 유예** + 승인 시 **LLM 재호출 없는 결정론 실행**
    - `L3` (메일 영구 삭제 등): 영구 하드락(재설정·규칙 승격 불가)
-5. **상황 맥락 인지 + 근거 기반 기억 (Context + GMA)**
-   - **실행 전 맥락 조립(`ContextAssembler`)**: 현재 로컬 날짜·시각, 상황별 GMA 회상, 최근 실행 5건(중복 방지), 최근 결재 결정(승인/거절 사유), 오늘의 봇 간 브리핑(`digest_items`), 다단계 이어받기(`continue_on_approve`)를 한 장의 브리프로 조립합니다.
-   - **FTS5 Trigram + 다중 홉 그래프 회상**: 3자 이상 트라이그램과 2자 한국어 키워드 폴백, `gma_links`(`supports`/`contradicts`/`refines`/`requires`/`opposes`) 그래프 확산 및 상충 규칙 감지를 지원합니다.
-   - **수정/거절 즉시 학습**: 인라인 수정 승인 시 변경된 필드·제거된 금액/수치/표현의 의미 차분(`summarizePayloadDiff`)을 자동 추출해 GMA에 기록하고, 거절 시 반례(`counterexample`)를 남깁니다.
-   - **에이전트 후보 격리(Anti-Poisoning)**: 봇이 `memory.propose_candidate`로 제안한 기억은 `candidate`(`provenance='agent'`)에 격리되며, 사람이 UI에서 `[채택(승격)]`하기 전까지 활성 판단 기준으로 주입되지 않습니다.
-   - **선택적 `gma-hub` 양방향 연동**: `AGENT_KERNEL_GMA_MCP_URL` 연결 시 활성 규칙·정정·철회·검색을 외부 GMA 허브와 양방향으로 공유합니다.
+7. **상황 맥락 인지 + 근거 기반 기억 (Context + GMA)**
+   - **실행 전 맥락 조립(`ContextAssembler`)**: 현지 날짜·시각, 상황별 GMA 회상, 최근 실행, 최근 결재 사유, 브리핑, 다단계 이어받기(`continue_on_approve`)를 통합 조립합니다.
+   - **FTS5 Trigram + 다중 홉 그래프 회상**: 3자 이상 트라이그램과 2자 한국어 폴백, `gma_links` 그래프 확산 및 상충 규칙 감지를 지원합니다.
+   - **수정/거절 즉시 학습 & 후보 격리(Anti-Poisoning)**: 수정 차분(`summarizePayloadDiff`) 및 거절 반례를 기록하고, 봇이 제안한 기억은 사람이 `[채택]`하기 전까지 격리합니다.
 
 ---
 
@@ -33,7 +42,7 @@
 
 - Node.js `>= 22.13.0` (내장 `node:sqlite` + FTS5 trigram 사용)
 - 선택 사항:
-  - AI CLI: `claude`, `codex`, `gemini`, `ollama` 중 1개 이상
+  - AI CLI: `claude`, `codex`, `ollama` 중 1개 이상 (`gemini`는 현재 설치 감지만 지원)
   - 암호화 Vault: `age` / `age-keygen` (`brew install age`)
 
 ---
@@ -41,25 +50,25 @@
 ## 3분 빠른 시작
 
 ```bash
-git clone https://github.com/replexme/local-agent-kernel.git
-cd local-agent-kernel
+git clone https://github.com/replex-me/mybee.git
+cd mybee
 
-# 1. ~/.local-agent-kernel 초기화 및 스타터 봇 5종 복사
-node ./bin/agent-kernel.mjs init
+# 1. ~/.mybee 초기화 및 스타터 봇 5종 복사
+node ./bin/mybee.mjs init
 
-# 2. 설치된 AI CLI 및 로그인 상태 감지
-node ./bin/agent-kernel.mjs detect
+# 2. 필수 인증 환경 변수 설정 (최소 8자 이상 필수, 두 토큰은 서로 다른 값 사용)
+export MYBEE_PASSWORD='change-this-strong-password'
+export MYBEE_MCP_TOKEN='change-this-distinct-mcp-token'
 
-# 3. 보안·권한·SQLite·필터 자가 진단
-node ./bin/agent-kernel.mjs doctor
+# 3. 설치된 AI CLI 감지 및 보안·권한·SQLite·필터 자가 진단
+node ./bin/mybee.mjs detect
+node ./bin/mybee.mjs doctor
 
-# 4. 운영 콘솔 & 스케줄러 시작 (반드시 강한 비밀번호 또는 토큰 설정)
-export AGENT_KERNEL_PASSWORD='change-this-strong-password'
-export AGENT_KERNEL_MCP_TOKEN='change-this-distinct-mcp-token'
-node ./bin/agent-kernel.mjs start
+# 4. 운영 콘솔 & 스케줄러 시작
+node ./bin/mybee.mjs start
 ```
 
-브라우저에서 `http://127.0.0.1:4380/` 을 열면 결재함(Inbox), 정시 브리핑 및 1클릭 되돌리기(Digest & Activity), 봇 권한 매트릭스(Bots & Trust), GMA 기억 인스펙터(Memory)를 바로 사용할 수 있습니다.  
+브라우저에서 `http://127.0.0.1:4380/` 을 열면 MyBee Control Plane(홈·분할 워크스페이스·브리핑·루틴·기억·설정)을 바로 사용할 수 있습니다.  
 원격 접근이 필요할 때는 **루프백 바인드를 유지한 채** Tailscale Serve HTTPS 뒤에 연결하세요:
 
 ```bash
@@ -70,16 +79,19 @@ tailscale serve --bg --https=4380 4380
 
 ## 내 Claude Code / Codex CLI 연결하기 (`Operator MCP`)
 
-내 터미널에서 쓰는 Claude Code나 Codex CLI에 커널의 `/mcp` 엔드포인트를 붙이면 대화 중에 바로 미결재 티켓 확인, 승인/거절, 봇 실행, GMA 검색·정정, 정책 회수가 가능합니다.
+내 터미널에서 쓰는 Claude Code나 Codex CLI에 MyBee `/mcp` 엔드포인트를 붙이면 대화 중에 바로 미결재 티켓 확인, 승인/거절, 봇 실행, GMA 검색·정정, 정책 회수, 비상 정지가 가능합니다.
 
 ```bash
-node ./bin/agent-kernel.mjs mcp-config
+node ./bin/mybee.mjs mcp-config
 ```
 
-제공되는 Operator MCP 도구 (12종):
+제공되는 Operator MCP 도구 (14종):
 - `kernel_status`, `kernel_inbox`, `kernel_approve`, `kernel_reject`, `kernel_run_bot`, `kernel_undo`
 - `kernel_memory_list`, `kernel_memory_search`, `kernel_memory_record`, `kernel_memory_correct`
 - `kernel_policy_rules`, `kernel_policy_revoke`
+- `kernel_adapters`, `kernel_kill_all`
+
+> **보안 원칙:** `MYBEE_MCP_TOKEN`(`/mcp`)은 운영자 CLI 전용입니다. Paseo CLI 인자·Hermes 게이트웨이·외부 메신저 LLM에는 절대 노출하지 않으며, 메신저 유입에는 `/api/gateway/inbound`와 전용 `MYBEE_GATEWAY_WEBHOOK_TOKEN`만 사용합니다. 또한 모든 CLI `--version` 감지 프로브도 `buildSanitizedCliEnv` 최소 환경으로 실행됩니다.
 
 ---
 
@@ -87,10 +99,11 @@ node ./bin/agent-kernel.mjs mcp-config
 
 | 명령어 | 설명 |
 |---|---|
-| `init` | `~/.local-agent-kernel` 생성 및 스타터 봇(`bots/`) 배치 |
+| `init` | `~/.mybee` 생성 및 스타터 봇(`bots/`) 배치 |
 | `detect` | 설치된 로컬 CLI 감지 (`claude`, `codex`, `gemini`, `ollama`) |
-| `doctor` | 루프백 바인드, 권한(`0700`/`0600`), 심볼릭링크 탈출, WAL, 필터 검사 |
-| `mcp-config` | Claude Code & Codex CLI `/mcp` 연결 스니펫 생성 |
+| `adapters` | `native` · `paseo` · `hermes` 런타임 어댑터 및 드라이버 상태 JSON 조회 |
+| `doctor` | 루프백 바인드, 권한(`0700`/`0600`), 심볼릭링크 탈출, WAL, 필터, `age` 볼트, 어댑터 검사 JSON 출력 |
+| `mcp-config` | Claude/Codex `/mcp`, Hermes 게이트웨이 YAML, Paseo 연동 스니펫 생성 |
 | `start` | HTTP UI/API + `/mcp` + `/broker/mcp` + 크론 스케줄러 시작 |
 | `run <botId> [지시]` | 특정 봇 1회 실행 |
 | `dry-run <botId> [지시]` | 외부 변경 없이 예상 L0/L1/L2 동작 시뮬레이션 |
@@ -114,7 +127,7 @@ cli:
   fallback: codex
 trigger:
   cron: "*/10 * * * *"
-  filter: ./filter.mjs        # stdout이 'NO_REPLY'면 CLI 호출 0회로 즉시 종료
+  # filter: ./filter.mjs      # (선택) server-watch/file-janitor/rss-grants-watch처럼 'NO_REPLY' 반환 시 CLI 호출 0회
 budget:
   max_cli_runs_per_day: 24
   max_tool_calls_per_run: 8
@@ -155,18 +168,32 @@ output:
 
 ## 주요 환경 변수
 
+모든 환경 변수는 `MYBEE_*`를 기본으로 사용하며, 기존 환경과의 호환을 위해 `AGENT_KERNEL_*` 접두사 폴백도 자동 지원합니다.
+
 | 변수 | 기본값 | 설명 |
 |---|---|---|
-| `AGENT_KERNEL_HOST` | `127.0.0.1` | 바인드 호스트 (원격 plain HTTP 차단) |
-| `AGENT_KERNEL_PORT` | `4380` | HTTP 서버 포트 |
-| `AGENT_KERNEL_PASSWORD` | — | UI 로그인 비밀번호 (`API_TOKEN`과 둘 중 하나 필수) |
-| `AGENT_KERNEL_API_TOKEN` | — | REST API Bearer 토큰 |
-| `AGENT_KERNEL_MCP_TOKEN` | — | `/mcp` 전용 토큰 (UI/API 토큰과 반드시 분리) |
-| `AGENT_KERNEL_ALLOWED_ORIGINS` | `""` | Tailscale/Caddy 등 추가 허용 HTTPS Origin (쉼표 구분, `*` 금지) |
-| `AGENT_KERNEL_ALLOWED_HOSTS` | `""` | DNS 리바인딩 방어용 추가 허용 `Host` 헤더 |
-| `AGENT_KERNEL_GMA_MCP_URL` | `""` | 외부 `gma-hub` `/mcp` URL (선택) |
-| `AGENT_KERNEL_GMA_MCP_TOKEN` | `""` | 외부 `gma-hub` Bearer 토큰 (원격 호스트 시 `https://` 필수) |
-| `AGENT_KERNEL_NTFY_URL` | `""` | L2 결재 알림용 `ntfy` URL (선택) |
+| `MYBEE_HOST` | `127.0.0.1` | 바인드 호스트 (원격 plain HTTP 차단) |
+| `MYBEE_PORT` | `4380` | HTTP 서버 포트 |
+| `MYBEE_USER` | `admin` | UI 로그인 기본 사용자명 |
+| `MYBEE_PASSWORD` | — | UI 로그인 비밀번호 (`API_TOKEN`과 둘 중 하나 필수) |
+| `MYBEE_API_TOKEN` | — | REST API Bearer 토큰 |
+| `MYBEE_MCP_TOKEN` | — | `/mcp` 전용 토큰 (UI/API 토큰과 반드시 분리) |
+| `MYBEE_ALLOWED_ORIGINS` | `""` | Tailscale/Caddy 등 추가 허용 HTTPS Origin (쉼표 구분, `*` 금지) |
+| `MYBEE_ALLOWED_HOSTS` | `""` | DNS 리바인딩 방어용 추가 허용 `Host` 헤더 |
+| `MYBEE_GMA_MCP_URL` | `""` | 외부 `gma-hub` `/mcp` URL (선택) |
+| `MYBEE_GMA_MCP_TOKEN` | `""` | 외부 `gma-hub` Bearer 토큰 (원격 호스트 시 `https://` 필수) |
+| `MYBEE_NTFY_URL` | `""` | L2 결재 알림용 `ntfy` URL (선택) |
+| `MYBEE_RUNTIME_DEFAULT` | `native` | 기본 런타임 어댑터 (`native` \| `paseo` \| `hermes` \| `auto`) |
+| `MYBEE_GATEWAY_WEBHOOK_TOKEN` | `""` | `/api/gateway/inbound` 전용 Bearer 토큰 (UI/API/MCP 토큰과 분리 필수) |
+| `MYBEE_PASEO_BIN` / `_HOST` / `_HOME` | `""` | Paseo CLI 경로 · 원격 호스트 · 홈 override (선택) |
+| `MYBEE_HERMES_ALLOW_API` | `false` | Hermes 유료 API 호출 허용 여부 (`false`면 루프백/ollama만 허용) |
+| `MYBEE_HERMES_LOCAL_ENDPOINT` | `""` | Hermes 로컬 OpenAI 호환 루프백 URL (선택) |
+| `MYBEE_MAIL_DRIVER` | `local` | 메일 드라이버 (`local` \| `gws` \| `himalaya` \| `auto`: `gws`→`himalaya`→`local`) |
+| `MYBEE_CALENDAR_DRIVER` | `local` | 캘린더 드라이버 (`local` \| `gws` \| `auto`: `gws`→`local`) |
+| `MYBEE_GWS_CALENDAR_ID` | `primary` | `gws calendar` 대상 캘린더 ID |
+| `MYBEE_HIMALAYA_ACCOUNT` | `""` | `himalaya` IMAP/SMTP 계정 이름 override |
+| `MYBEE_HIMALAYA_FOLDER` | `INBOX` | `himalaya envelope list` 조회 폴더 |
+| `MYBEE_GWS_BIN` / `_HIMALAYA_BIN` | `""` | `gws` / `himalaya` 실행 바이너리 경로 override |
 
 ---
 
@@ -174,11 +201,11 @@ output:
 
 ```bash
 npm test
-node ./bin/agent-kernel.mjs doctor
+node ./bin/mybee.mjs doctor
 ```
 
-- Zero-XSS: UI는 `Content-Security-Policy` (`script-src 'self'`, `unsafe-inline` 없음) 아래 순수 DOM API만 사용(`innerHTML` 미사용).
-- SSRF 방어: `web.fetch_feed`는 사설/루프백/CGNAT(`100.64/10`)/메타데이터/NAT64/매핑 IPv6·DNS 리바인딩·리다이렉트를 차단.
+- Zero-XSS: UI는 `Content-Security-Policy` (`script-src 'self'; style-src 'self'`, `unsafe-inline` 없음) 아래 순수 DOM API만 사용(`innerHTML` 미사용).
+- SSRF 방어: `web.fetch_feed`와 `upstream-proxy`는 사설/루프백/CGNAT(`100.64/10`)/메타데이터/NAT64/매핑 IPv6·DNS 리바인딩·리다이렉트를 차단.
 - Taint 격리: 비신뢰 외부 입력에서 나온 수신자·URL로 외부 발송 시 기존 신뢰 규칙이 있어도 무조건 `L2`로 승격.
 
 ## 라이선스

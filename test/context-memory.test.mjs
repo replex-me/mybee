@@ -430,7 +430,7 @@ test("Policy governance REST APIs (revoke rule, bot capability tightening only) 
   const { dir, cfg, app } = makeTestKernel();
   const { port } = await app.start({ enableScheduler: false });
   const base = `http://127.0.0.1:${port}`;
-  const auth = "Basic " + Buffer.from("replex:pw-ctxmem-strong-123").toString("base64");
+  const auth = "Basic " + Buffer.from("admin:pw-ctxmem-strong-123").toString("base64");
 
   try {
     // 1. Promote a rule then list & revoke via REST API

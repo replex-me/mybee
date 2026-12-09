@@ -4,7 +4,7 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 
-const feedUrls = String(process.env.AGENT_KERNEL_FILTER_FEED_URLS || "")
+const feedUrls = String(process.env.MYBEE_FILTER_FEED_URLS || process.env.AGENT_KERNEL_FILTER_FEED_URLS || "")
   .split(",")
   .map((s) => s.trim())
   .filter((u) => /^https?:\/\//i.test(u));
@@ -14,9 +14,11 @@ if (feedUrls.length === 0) {
   process.exit(0);
 }
 
-const dataDir = process.env.AGENT_KERNEL_DATA_DIR || "";
+const dataDir = process.env.MYBEE_DATA_DIR || process.env.AGENT_KERNEL_DATA_DIR || "";
 const stateDir = dataDir ? path.join(dataDir, "state") : "";
-const stateFile = stateDir ? path.join(stateDir, `${process.env.AGENT_KERNEL_FILTER_STATE_NAME || "rss-grants-watch"}.json`) : "";
+const stateFile = stateDir
+  ? path.join(stateDir, `${process.env.MYBEE_FILTER_STATE_NAME || process.env.AGENT_KERNEL_FILTER_STATE_NAME || "rss-grants-watch"}.json`)
+  : "";
 let prev = { seenHashes: {} };
 if (stateFile && fs.existsSync(stateFile)) {
   try {
@@ -36,7 +38,7 @@ for (const rawUrl of feedUrls.slice(0, 6)) {
     const timer = setTimeout(() => controller.abort(), 7000);
     const resp = await fetch(rawUrl, {
       redirect: "error",
-      headers: { "User-Agent": "local-agent-kernel-filter/0.2" },
+      headers: { "User-Agent": "mybee-filter/0.2" },
       signal: controller.signal,
     });
     clearTimeout(timer);

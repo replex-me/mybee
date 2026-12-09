@@ -19,7 +19,7 @@ export function createMemoryContextCapabilities() {
         required: ["query"],
         properties: {
           query: { type: "string", description: "조회할 인물·도메인·주제·키워드" },
-          scope: { type: "string", description: "특정 범위(예: bot:mail-sentry, global). 생략 시 현재 봇 + global" },
+          scope: { type: "string", description: "특정 범위(예: bot:mail-triage, global). 생략 시 현재 봇 + global" },
           limit: { type: "integer", minimum: 1, maximum: 15, description: "최대 반환 건수" },
         },
       },
@@ -133,7 +133,7 @@ export function createMemoryContextCapabilities() {
           text: { type: "string", description: "제안할 기준·관찰·요약 문장 (인간 채택 전까지 활성 규칙으로 주입되지 않음)" },
           kind: { type: "string", enum: ["observation", "preference", "rule", "procedure", "question"], description: "기억 종류" },
           condition: { type: "string", description: "적용 조건 (선택)" },
-          scope: { type: "string", description: "범위 (예: bot:notes-organizer, global)" },
+          scope: { type: "string", description: "범위 (예: bot:file-janitor, global)" },
           reason: { type: "string", description: "제안 근거 요약" },
         },
       },

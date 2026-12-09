@@ -11,53 +11,59 @@ const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
  * @returns {object}
  */
 export function loadConfig(env = process.env) {
-  const host = (env.AGENT_KERNEL_HOST || "127.0.0.1").trim();
-  const portRawStr = env.AGENT_KERNEL_PORT !== undefined ? String(env.AGENT_KERNEL_PORT).trim() : "4380";
+  const host = (envPick(env, "HOST") || "127.0.0.1").trim();
+  const portRaw = envPick(env, "PORT");
+  const portRawStr = portRaw !== undefined ? String(portRaw).trim() : "4380";
   const portNum = Number(portRawStr);
   if (!portRawStr || !Number.isInteger(portNum) || portNum < 0 || portNum > 65535) {
-    throw new Error(`Invalid AGENT_KERNEL_PORT: ${portRawStr}`);
+    throw new Error(`Invalid MYBEE_PORT: ${portRawStr}`);
   }
   const port = portNum;
-  const requireAuth = parseBool(env.AGENT_KERNEL_REQUIRE_AUTH, true);
+  const requireAuth = parseBool(envPick(env, "REQUIRE_AUTH"), true);
 
   if (!requireAuth && !LOOPBACK_HOSTS.has(host)) {
     throw new Error(`Refusing unauthenticated bind on non-loopback host: ${host}`);
   }
 
-  const allowRemoteHttp = parseBool(env.AGENT_KERNEL_ALLOW_REMOTE_HTTP, false);
+  const allowRemoteHttp = parseBool(envPick(env, "ALLOW_REMOTE_HTTP"), false);
   if (!LOOPBACK_HOSTS.has(host) && !allowRemoteHttp) {
     throw new Error(
-      `Refusing plain HTTP bind on non-loopback host '${host}' without TLS termination flag AGENT_KERNEL_ALLOW_REMOTE_HTTP=1`,
+      `Refusing plain HTTP bind on non-loopback host '${host}' without TLS termination flag MYBEE_ALLOW_REMOTE_HTTP=1`,
     );
   }
 
+  const explicitDataDir = envPick(env, "DATA_DIR");
+  const defaultMyBeeDir = path.join(os.homedir(), ".mybee");
+  const legacyKernelDir = path.join(os.homedir(), ".local-agent-kernel");
   const dataDir = path.resolve(
-    env.AGENT_KERNEL_DATA_DIR || path.join(os.homedir(), ".local-agent-kernel"),
+    explicitDataDir ||
+      (!fs.existsSync(defaultMyBeeDir) && fs.existsSync(legacyKernelDir) ? legacyKernelDir : defaultMyBeeDir),
   );
-  const botsDir = path.resolve(env.AGENT_KERNEL_BOTS_DIR || path.join(dataDir, "bots"));
+  const botsDir = path.resolve(envPick(env, "BOTS_DIR") || path.join(dataDir, "bots"));
   const workspaceRoot = path.resolve(
-    env.AGENT_KERNEL_WORKSPACE_ROOT || path.join(dataDir, "workspace"),
+    envPick(env, "WORKSPACE_ROOT") || path.join(dataDir, "workspace"),
   );
-  const logRoots = parseList(env.AGENT_KERNEL_LOG_ROOTS).map((p) => path.resolve(p));
-  const dbPath = path.resolve(env.AGENT_KERNEL_DB_PATH || path.join(dataDir, "kernel.sqlite"));
-  const vaultAgeFile = path.resolve(env.AGENT_KERNEL_VAULT_AGE_FILE || path.join(dataDir, "vault.age"));
-  const ageIdentityFile = env.AGENT_KERNEL_AGE_KEY_FILE
-    ? path.resolve(env.AGENT_KERNEL_AGE_KEY_FILE)
+  const logRoots = parseList(envPick(env, "LOG_ROOTS")).map((p) => path.resolve(p));
+  const dbPath = path.resolve(envPick(env, "DB_PATH") || path.join(dataDir, "kernel.sqlite"));
+  const vaultAgeFile = path.resolve(envPick(env, "VAULT_AGE_FILE") || path.join(dataDir, "vault.age"));
+  const rawAgeKeyFile = envPick(env, "AGE_KEY_FILE");
+  const ageIdentityFile = rawAgeKeyFile
+    ? path.resolve(rawAgeKeyFile)
     : path.join(dataDir, "kernel.agekey");
 
-  const uiUser = (env.AGENT_KERNEL_USER || "replex").trim();
-  const uiPassword = (env.AGENT_KERNEL_PASSWORD || "").trim();
-  const apiToken = (env.AGENT_KERNEL_API_TOKEN || "").trim();
-  const mcpToken = (env.AGENT_KERNEL_MCP_TOKEN || "").trim();
+  const uiUser = (envPick(env, "USER") || "admin").trim();
+  const uiPassword = (envPick(env, "PASSWORD") || "").trim();
+  const apiToken = (envPick(env, "API_TOKEN") || "").trim();
+  const mcpToken = (envPick(env, "MCP_TOKEN") || "").trim();
 
   if (requireAuth && !uiPassword && !apiToken) {
     throw new Error(
-      "Missing credentials: set AGENT_KERNEL_PASSWORD or AGENT_KERNEL_API_TOKEN (or set AGENT_KERNEL_REQUIRE_AUTH=0 strictly on loopback).",
+      "Missing credentials: set MYBEE_PASSWORD or MYBEE_API_TOKEN (or set MYBEE_REQUIRE_AUTH=0 strictly on loopback).",
     );
   }
   if (mcpToken && ((apiToken && mcpToken === apiToken) || (uiPassword && mcpToken === uiPassword))) {
     throw new Error(
-      "Security invariant violated: AGENT_KERNEL_MCP_TOKEN must be distinct from AGENT_KERNEL_API_TOKEN and AGENT_KERNEL_PASSWORD.",
+      "Security invariant violated: MYBEE_MCP_TOKEN must be distinct from MYBEE_API_TOKEN and MYBEE_PASSWORD.",
     );
   }
 
@@ -67,44 +73,103 @@ export function loadConfig(env = process.env) {
     `http://[::1]:${port}`,
   ];
   const allowedOrigins = new Set(defaultOrigins);
-  for (const rawOrigin of parseList(env.AGENT_KERNEL_ALLOWED_ORIGINS)) {
+  for (const rawOrigin of parseList(envPick(env, "ALLOWED_ORIGINS"))) {
     if (rawOrigin === "*" || rawOrigin.toLowerCase() === "null") {
-      throw new Error(`Forbidden wildcard or null entry in AGENT_KERNEL_ALLOWED_ORIGINS: ${rawOrigin}`);
+      throw new Error(`Forbidden wildcard or null entry in MYBEE_ALLOWED_ORIGINS: ${rawOrigin}`);
     }
     let parsed;
     try {
       parsed = new URL(rawOrigin);
     } catch {
-      throw new Error(`Invalid origin URL in AGENT_KERNEL_ALLOWED_ORIGINS: ${rawOrigin}`);
+      throw new Error(`Invalid origin URL in MYBEE_ALLOWED_ORIGINS: ${rawOrigin}`);
     }
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      throw new Error(`Unsupported origin scheme in AGENT_KERNEL_ALLOWED_ORIGINS: ${rawOrigin}`);
+      throw new Error(`Unsupported origin scheme in MYBEE_ALLOWED_ORIGINS: ${rawOrigin}`);
     }
     allowedOrigins.add(parsed.origin);
   }
 
   const allowedHosts = new Set(
-    parseList(env.AGENT_KERNEL_ALLOWED_HOSTS).map((h) => h.toLowerCase()),
+    parseList(envPick(env, "ALLOWED_HOSTS")).map((h) => h.toLowerCase()),
   );
 
-  const gmaUrl = validateOptionalServiceUrl((env.AGENT_KERNEL_GMA_MCP_URL || "").trim(), (env.AGENT_KERNEL_GMA_MCP_TOKEN || "").trim(), "AGENT_KERNEL_GMA_MCP_URL");
-  const gmaToken = (env.AGENT_KERNEL_GMA_MCP_TOKEN || "").trim();
-  const ntfyUrl = validateOptionalServiceUrl((env.AGENT_KERNEL_NTFY_URL || "").trim(), (env.AGENT_KERNEL_NTFY_TOKEN || "").trim(), "AGENT_KERNEL_NTFY_URL");
-  const ntfyToken = (env.AGENT_KERNEL_NTFY_TOKEN || "").trim();
-  const ntfyFormat = (env.AGENT_KERNEL_NTFY_FORMAT || "auto").trim().toLowerCase();
+  const gmaUrl = validateOptionalServiceUrl((envPick(env, "GMA_MCP_URL") || "").trim(), (envPick(env, "GMA_MCP_TOKEN") || "").trim(), "MYBEE_GMA_MCP_URL");
+  const gmaToken = (envPick(env, "GMA_MCP_TOKEN") || "").trim();
+  const ntfyUrl = validateOptionalServiceUrl((envPick(env, "NTFY_URL") || "").trim(), (envPick(env, "NTFY_TOKEN") || "").trim(), "MYBEE_NTFY_URL");
+  const ntfyToken = (envPick(env, "NTFY_TOKEN") || "").trim();
+  const ntfyFormat = (envPick(env, "NTFY_FORMAT") || "auto").trim().toLowerCase();
+
+  const mailDriver = (envPick(env, "MAIL_DRIVER") || "local").trim().toLowerCase();
+  if (!["local", "gws", "himalaya", "auto"].includes(mailDriver)) {
+    throw new Error(`Invalid MYBEE_MAIL_DRIVER: ${mailDriver}`);
+  }
+  const calendarDriver = (envPick(env, "CALENDAR_DRIVER") || "local").trim().toLowerCase();
+  if (!["local", "gws", "auto"].includes(calendarDriver)) {
+    throw new Error(`Invalid MYBEE_CALENDAR_DRIVER: ${calendarDriver}`);
+  }
+  const gwsBin = (envPick(env, "GWS_BIN") || "").trim();
+  const himalayaBin = (envPick(env, "HIMALAYA_BIN") || "").trim();
+  const himalayaAccount = (envPick(env, "HIMALAYA_ACCOUNT") || "").trim();
+  const himalayaFolder = (envPick(env, "HIMALAYA_FOLDER") || "INBOX").trim();
+  const gwsCalendarId = (envPick(env, "GWS_CALENDAR_ID") || "primary").trim();
+
+  const runtimeDefault = (envPick(env, "RUNTIME_DEFAULT") || "native").trim().toLowerCase();
+  if (!["native", "paseo", "hermes", "auto"].includes(runtimeDefault)) {
+    throw new Error(`Invalid MYBEE_RUNTIME_DEFAULT: ${runtimeDefault}`);
+  }
+
+  const hermesAllowApiBilling = parseBool(envPick(env, "HERMES_ALLOW_API"), false);
+  const hermesLocalEndpoint = validateOptionalServiceUrl(
+    (envPick(env, "HERMES_LOCAL_ENDPOINT") || "").trim(),
+    "",
+    "MYBEE_HERMES_LOCAL_ENDPOINT",
+  );
+  if (hermesLocalEndpoint && !hermesAllowApiBilling) {
+    const epHost = new URL(hermesLocalEndpoint).hostname.replace(/^\[|\]$/g, "").toLowerCase();
+    if (!LOOPBACK_HOSTS.has(epHost)) {
+      throw new Error(
+        `Refusing non-loopback MYBEE_HERMES_LOCAL_ENDPOINT (${hermesLocalEndpoint}) when MYBEE_HERMES_ALLOW_API is disabled.`,
+      );
+    }
+  }
+
+  const gatewayToken = (envPick(env, "GATEWAY_WEBHOOK_TOKEN") || "").trim();
+  if (
+    gatewayToken &&
+    ((apiToken && gatewayToken === apiToken) ||
+      (uiPassword && gatewayToken === uiPassword) ||
+      (mcpToken && gatewayToken === mcpToken))
+  ) {
+    throw new Error(
+      "Security invariant violated: MYBEE_GATEWAY_WEBHOOK_TOKEN must be distinct from API, UI, and MCP tokens.",
+    );
+  }
+  if (requireAuth) {
+    for (const [label, secretVal] of [
+      ["MYBEE_PASSWORD", uiPassword],
+      ["MYBEE_API_TOKEN", apiToken],
+      ["MYBEE_MCP_TOKEN", mcpToken],
+      ["MYBEE_GATEWAY_WEBHOOK_TOKEN", gatewayToken],
+    ]) {
+      if (secretVal && secretVal.length < 8) {
+        throw new Error(`Security invariant violated: ${label} must be at least 8 characters.`);
+      }
+    }
+  }
 
   let countdownMs = 5000;
-  if (env.AGENT_KERNEL_COUNTDOWN_MS !== undefined && String(env.AGENT_KERNEL_COUNTDOWN_MS).trim() !== "") {
-    const parsedCd = Number(String(env.AGENT_KERNEL_COUNTDOWN_MS).trim());
+  const countdownRaw = envPick(env, "COUNTDOWN_MS");
+  if (countdownRaw !== undefined && String(countdownRaw).trim() !== "") {
+    const parsedCd = Number(String(countdownRaw).trim());
     if (!Number.isInteger(parsedCd) || parsedCd < 0 || parsedCd > 60000) {
-      throw new Error(`Invalid AGENT_KERNEL_COUNTDOWN_MS (must be integer 0..60000): ${env.AGENT_KERNEL_COUNTDOWN_MS}`);
+      throw new Error(`Invalid MYBEE_COUNTDOWN_MS (must be integer 0..60000): ${countdownRaw}`);
     }
     countdownMs = parsedCd;
   }
 
   const digestSchedule = {
-    morning: (env.AGENT_KERNEL_DIGEST_MORNING || "08:00").trim(),
-    evening: (env.AGENT_KERNEL_DIGEST_EVENING || "21:00").trim(),
+    morning: (envPick(env, "DIGEST_MORNING") || "08:00").trim(),
+    evening: (envPick(env, "DIGEST_EVENING") || "21:00").trim(),
   };
 
   return {
@@ -124,8 +189,8 @@ export function loadConfig(env = process.env) {
     mcpToken,
     allowedOrigins,
     allowedHosts,
-    allowedFeedUrls: parseList(env.AGENT_KERNEL_ALLOWED_FEED_URLS),
-    allowedFeedDomains: parseList(env.AGENT_KERNEL_ALLOWED_FEED_DOMAINS).map((d) => d.toLowerCase()),
+    allowedFeedUrls: parseList(envPick(env, "ALLOWED_FEED_URLS")),
+    allowedFeedDomains: parseList(envPick(env, "ALLOWED_FEED_DOMAINS")).map((d) => d.toLowerCase()),
     gmaUrl,
     gmaToken,
     ntfyUrl,
@@ -134,12 +199,44 @@ export function loadConfig(env = process.env) {
     countdownMs,
     digestSchedule,
     cliHomeAllowlist: {
-      claudeDir: env.AGENT_KERNEL_CLAUDE_HOME || "",
-      codexDir: env.AGENT_KERNEL_CODEX_HOME || "",
+      claudeDir: envPick(env, "CLAUDE_HOME") || "",
+      codexDir: envPick(env, "CODEX_HOME") || "",
     },
     claudeOauthToken: (env.CLAUDE_CODE_OAUTH_TOKEN || "").trim(),
-    allowedRestartServices: parseList(env.AGENT_KERNEL_ALLOWED_SERVICES),
+    allowedRestartServices: parseList(envPick(env, "ALLOWED_SERVICES")),
+    runtimeDefault,
+    gatewayToken,
+    paseo: {
+      binPath: (envPick(env, "PASEO_BIN") || "").trim(),
+      host: (envPick(env, "PASEO_HOST") || "").trim(),
+      home: (envPick(env, "PASEO_HOME") || "").trim(),
+      workspaceId: (envPick(env, "PASEO_WORKSPACE") || "").trim(),
+    },
+    hermes: {
+      binPath: (envPick(env, "HERMES_BIN") || "").trim(),
+      profile: (envPick(env, "HERMES_PROFILE") || "").trim(),
+      localEndpoint: hermesLocalEndpoint,
+      allowApiBilling: hermesAllowApiBilling,
+    },
+    mail: {
+      driver: mailDriver,
+      gwsBin,
+      himalayaBin,
+      himalayaAccount,
+      himalayaFolder,
+    },
+    calendar: {
+      driver: calendarDriver,
+      gwsBin,
+      calendarId: gwsCalendarId,
+    },
   };
+}
+
+function envPick(env, suffix) {
+  const mybeeKey = `MYBEE_${suffix}`;
+  if (env[mybeeKey] !== undefined) return env[mybeeKey];
+  return env[`AGENT_KERNEL_${suffix}`];
 }
 
 /**
@@ -202,6 +299,16 @@ export function localDayKey(date = new Date()) {
   const m = String(date.getMonth() + 1).padStart(2, "0");
   const d = String(date.getDate()).padStart(2, "0");
   return `${y}-${m}-${d}`;
+}
+
+/**
+ * Return UTC ISO timestamp for local midnight of the given date
+ * (safe to compare against UTC ISO `created_at` columns across all timezones).
+ * @param {Date} [date]
+ * @returns {string}
+ */
+export function localDayStartIso(date = new Date()) {
+  return new Date(date.getFullYear(), date.getMonth(), date.getDate()).toISOString();
 }
 
 /**

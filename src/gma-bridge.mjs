@@ -643,6 +643,79 @@ export class GmaBridge {
   }
 
   /**
+   * List all active GMA memory conflict pairs (`contradicts` or `opposes` links where both sides are active).
+   * @param {{ scope?: string }} [opts]
+   * @returns {Array<object>}
+   */
+  listConflicts({ scope = "" } = {}) {
+    const cleanScope = String(scope || "").trim();
+    const rows = this.db
+      .prepare(
+        `SELECT l.id AS link_id, l.relation, l.reason, l.created_at AS link_created_at,
+                a.id AS a_id, a.scope AS a_scope, a.kind AS a_kind, a.text AS a_text, a.condition_text AS a_cond, a.updated_at AS a_updated,
+                b.id AS b_id, b.scope AS b_scope, b.kind AS b_kind, b.text AS b_text, b.condition_text AS b_cond, b.updated_at AS b_updated
+         FROM gma_links l
+         JOIN gma_memories a ON l.from_id = a.id
+         JOIN gma_memories b ON l.to_id = b.id
+         WHERE l.relation IN ('contradicts', 'opposes')
+           AND a.state = 'active'
+           AND b.state = 'active'
+         ORDER BY l.created_at DESC LIMIT 100`,
+      )
+      .all();
+
+    const seenPairs = new Set();
+    const out = [];
+    for (const r of rows) {
+      if (cleanScope && r.a_scope !== cleanScope && r.b_scope !== cleanScope && r.a_scope !== "global" && r.b_scope !== "global") {
+        continue;
+      }
+      const pairKey = [r.a_id, r.b_id].sort().join(":");
+      if (seenPairs.has(pairKey)) continue;
+      seenPairs.add(pairKey);
+      out.push({
+        linkId: r.link_id,
+        aId: r.a_id,
+        bId: r.b_id,
+        relation: r.relation,
+        reason: r.reason || "",
+        createdAt: r.link_created_at,
+        aText: r.a_text,
+        bText: r.b_text,
+        a: { id: r.a_id, scope: r.a_scope, kind: r.a_kind, text: r.a_text, condition: r.a_cond, updatedAt: r.a_updated },
+        b: { id: r.b_id, scope: r.b_scope, kind: r.b_kind, text: r.b_text, condition: r.b_cond, updatedAt: r.b_updated },
+      });
+    }
+    return out;
+  }
+
+  /**
+   * Return the most recently auto-learned active GMA memory captured from inline ticket edits or rejections,
+   * enabling instant preview + 1-click withdrawal in the Memory console.
+   * @returns {object | null}
+   */
+  getLastAutoLearned() {
+    const row = this.db
+      .prepare(
+        `SELECT m.*, e.source AS learned_source, e.created_at AS learned_at
+         FROM gma_experiences e
+         JOIN gma_links l ON l.from_id = e.id AND l.relation = 'supports'
+         JOIN gma_memories m ON m.id = l.to_id
+         WHERE e.source IN ('ticket_inline_edit', 'ticket_reject')
+           AND m.state = 'active'
+         ORDER BY e.created_at DESC
+         LIMIT 1`,
+      )
+      .get();
+    if (!row) return null;
+    return {
+      ...this._hydrateRow(row),
+      learnedSource: row.learned_source,
+      learnedAt: row.learned_at,
+    };
+  }
+
+  /**
    * Record which recalled memories were actually injected into or consulted during a run.
    * @param {Array<{ id: string, matchReason?: string }>} items
    * @param {{ runId: string, botId: string }} meta

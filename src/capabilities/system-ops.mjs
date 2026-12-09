@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { buildSanitizedCliEnv } from "../cli-runner.mjs";
 
 const SERVICE_NAME_RE = /^[a-z0-9][a-z0-9._-]{1,80}$/;
 
@@ -27,6 +28,7 @@ export function createSystemCapabilities() {
               execFileSync("/usr/sbin/sysctl", ["-n", "kern.memorystatus_vm_pressure_level"], {
                 encoding: "utf8",
                 timeout: 2000,
+                env: buildSanitizedCliEnv(ctx?.cfg),
               }).trim(),
             );
           } catch {
@@ -58,14 +60,14 @@ export function createSystemCapabilities() {
         additionalProperties: false,
         required: ["file"],
         properties: {
-          file: { type: "string", description: "AGENT_KERNEL_LOG_ROOTS 하위 로그 파일 경로" },
+          file: { type: "string", description: "MYBEE_LOG_ROOTS 하위 로그 파일 경로" },
           lines: { type: "integer", minimum: 1, maximum: 120, description: "마지막 N줄" },
         },
       },
       execute: async (input, ctx) => {
         const roots = ctx.cfg.logRoots || [];
         if (roots.length === 0) {
-          throw new Error("No AGENT_KERNEL_LOG_ROOTS configured.");
+          throw new Error("No MYBEE_LOG_ROOTS (or AGENT_KERNEL_LOG_ROOTS) configured.");
         }
         const resolvedRoots = roots
           .map((r) => {
@@ -77,7 +79,7 @@ export function createSystemCapabilities() {
           })
           .filter(Boolean);
         if (resolvedRoots.length === 0) {
-          throw new Error("No existing AGENT_KERNEL_LOG_ROOTS found on disk.");
+          throw new Error("No existing MYBEE_LOG_ROOTS (or AGENT_KERNEL_LOG_ROOTS) found on disk.");
         }
         const rawTarget = String(input.file || "");
         if (rawTarget.includes("\0")) throw new Error("Invalid path.");
@@ -87,7 +89,7 @@ export function createSystemCapabilities() {
         if (lst.isSymbolicLink()) throw new Error("Symlink log targets are forbidden.");
         const real = fs.realpathSync(abs);
         const allowed = resolvedRoots.some((rReal) => real === rReal || real.startsWith(rReal + path.sep));
-        if (!allowed) throw new Error("Log file is outside AGENT_KERNEL_LOG_ROOTS.");
+        if (!allowed) throw new Error("Log file is outside MYBEE_LOG_ROOTS.");
         const maxLines = Math.max(10, Math.min(120, Number(input.lines || 50)));
         const MAX_LOG_BYTES = 256 * 1024;
         const fd = fs.openSync(real, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
@@ -136,13 +138,16 @@ export function createSystemCapabilities() {
         if (!SERVICE_NAME_RE.test(svc)) throw new Error("Invalid service identifier.");
         const allow = ctx.cfg.allowedRestartServices || [];
         if (!allow.includes(svc)) {
-          throw new Error(`Service ${svc} is not in AGENT_KERNEL_ALLOWED_SERVICES allowlist.`);
+          throw new Error(`Service ${svc} is not in MYBEE_ALLOWED_SERVICES allowlist.`);
         }
         if (ctx.restartHandler) {
           await ctx.restartHandler(svc);
         } else if (process.platform === "darwin") {
           const uid = typeof process.getuid === "function" ? process.getuid() : 501;
-          execFileSync("/bin/launchctl", ["kickstart", "-k", `gui/${uid}/${svc}`], { timeout: 8000 });
+          execFileSync("/bin/launchctl", ["kickstart", "-k", `gui/${uid}/${svc}`], {
+            timeout: 8000,
+            env: buildSanitizedCliEnv(ctx?.cfg),
+          });
         } else {
           throw new Error("Service restart runner not configured on this OS.");
         }

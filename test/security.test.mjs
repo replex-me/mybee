@@ -42,9 +42,20 @@ test("loadConfig enforces auth, distinct MCP token, port/countdown bounds, and v
     () => loadConfig({ AGENT_KERNEL_PASSWORD: "pw1", AGENT_KERNEL_API_TOKEN: "same", AGENT_KERNEL_MCP_TOKEN: "same" }),
     /distinct/,
   );
+  for (const [k, v] of [
+    ["MYBEE_PASSWORD", "pw123"],
+    ["MYBEE_API_TOKEN", "api123"],
+    ["MYBEE_MCP_TOKEN", "mcp123"],
+    ["MYBEE_GATEWAY_WEBHOOK_TOKEN", "gw123"],
+  ]) {
+    assert.throws(
+      () => loadConfig({ MYBEE_PASSWORD: "valid-password-123", [k]: v }),
+      /at least 8 characters/,
+    );
+  }
   assert.throws(
     () => loadConfig({ AGENT_KERNEL_REQUIRE_AUTH: "0", AGENT_KERNEL_COUNTDOWN_MS: "not-a-number" }),
-    /Invalid AGENT_KERNEL_COUNTDOWN_MS/,
+    /Invalid MYBEE_COUNTDOWN_MS/,
   );
   assert.throws(
     () => loadConfig({ AGENT_KERNEL_REQUIRE_AUTH: "0", AGENT_KERNEL_ALLOWED_ORIGINS: "*" }),
@@ -62,7 +73,7 @@ test("SSRF defense blocks private, loopback, CGNAT, metadata, NAT64, 6to4, Tered
     "10.0.0.5",
     "172.16.4.2",
     "192.168.1.10",
-    "100.68.48.115",
+    "100.64.0.1",
     "169.254.169.254",
     "::1",
     "::127.0.0.1",
@@ -133,32 +144,39 @@ test("workspace path confinement blocks traversal, broken symlinks, secrets, and
 });
 
 test("BlindVault redacts raw, URL-encoded, Base64 secrets and excludes host secrets", () => {
-  const { cfg } = makeTempCfg();
-  process.env.SUPER_SECRET_TEST_TOKEN = "should-never-enter-cli";
-  const childEnv = buildSanitizedCliEnv(cfg);
-  assert.equal(childEnv.SUPER_SECRET_TEST_TOKEN, undefined);
+  const { dir, cfg } = makeTempCfg();
+  try {
+    process.env.SUPER_SECRET_TEST_TOKEN = "should-never-enter-cli";
+    const childEnv = buildSanitizedCliEnv(cfg);
+    assert.equal(childEnv.SUPER_SECRET_TEST_TOKEN, undefined);
 
-  const vault = new BlindVault({
-    allowKeychain: false,
-    memoryOverrides: { "mail.resend_api_key": "re_sec+987/654=321" },
-  });
-  assert.equal(vault.hasSecret("mail.resend_api_key"), true);
-  const loaded = vault.getSecret("mail.resend_api_key");
-  assert.equal(loaded, "re_sec+987/654=321");
+    const vault = new BlindVault({
+      allowKeychain: false,
+      memoryOverrides: { "mail.resend_api_key": "re_sec+987/654=321" },
+    });
+    assert.equal(vault.hasSecret("mail.resend_api_key"), true);
+    const loaded = vault.getSecret("mail.resend_api_key");
+    assert.equal(loaded, "re_sec+987/654=321");
 
-  const b64 = Buffer.from(loaded, "utf8").toString("base64");
-  const urlEnc = encodeURIComponent(loaded);
-  const scrubbed = vault.redactOutput({
-    message: `Raw ${loaded} B64 ${b64} URL ${urlEnc} sk-ant-abcdefghijklmnop Bearer abc/def+123456==`,
-    refresh_token: "rt_hidden",
-  });
-  assert.equal(scrubbed.refresh_token, "[REDACTED]");
-  assert.equal(scrubbed.message.includes(loaded), false);
-  assert.equal(scrubbed.message.includes(b64), false);
-  assert.equal(scrubbed.message.includes(urlEnc), false);
-  assert.equal(scrubbed.message.includes("sk-ant-"), false);
-  assert.equal(scrubbed.message.includes("abc/def+123456"), false);
-  delete process.env.SUPER_SECRET_TEST_TOKEN;
+    const b64 = Buffer.from(loaded, "utf8").toString("base64");
+    const b64url = Buffer.from(loaded, "utf8").toString("base64url");
+    const urlEnc = encodeURIComponent(loaded);
+    const scrubbed = vault.redactOutput({
+      message: `Raw ${loaded} B64 ${b64} B64URL ${b64url} URL ${urlEnc} sk-ant-abcdefghijklmnop Bearer abc/def+123456== Basic cmVwbGV4OnNlY3JldA==`,
+      refresh_token: "rt_hidden",
+    });
+    assert.equal(scrubbed.refresh_token, "[REDACTED]");
+    assert.equal(scrubbed.message.includes(loaded), false);
+    assert.equal(scrubbed.message.includes(b64), false);
+    assert.equal(scrubbed.message.includes(b64url), false);
+    assert.equal(scrubbed.message.includes(urlEnc), false);
+    assert.equal(scrubbed.message.includes("sk-ant-"), false);
+    assert.equal(scrubbed.message.includes("abc/def+123456"), false);
+    assert.equal(scrubbed.message.includes("cmVwbGV4OnNlY3JldA"), false);
+  } finally {
+    delete process.env.SUPER_SECRET_TEST_TOKEN;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("strict input validation, fail-closed policy, L3 lock, email normalization, and audit immutability", async () => {
@@ -298,4 +316,27 @@ test("tainted untrusted mail recipient and unlisted feed URLs escalate unconditi
     db.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("MYBEE_* env vars take precedence over AGENT_KERNEL_* legacy fallbacks", () => {
+  const prevCfg = loadConfig({
+    MYBEE_PORT: "4480",
+    AGENT_KERNEL_PORT: "4380",
+    MYBEE_USER: "beeuser",
+    AGENT_KERNEL_USER: "legacyuser",
+    MYBEE_PASSWORD: "new-password-123",
+    AGENT_KERNEL_PASSWORD: "old-password-123",
+    MYBEE_MCP_TOKEN: "new-mcp-tok-123",
+    AGENT_KERNEL_MCP_TOKEN: "old-mcp-tok-123",
+    AGENT_KERNEL_GATEWAY_WEBHOOK_TOKEN: "legacy-gw-tok-123",
+  });
+  assert.equal(prevCfg.port, 4480);
+  assert.equal(prevCfg.uiUser, "beeuser");
+  assert.equal(prevCfg.uiPassword, "new-password-123");
+  assert.equal(prevCfg.mcpToken, "new-mcp-tok-123");
+  assert.equal(prevCfg.gatewayToken, "legacy-gw-tok-123");
+
+  const defaultCfg = loadConfig({ MYBEE_REQUIRE_AUTH: "0" });
+  assert.equal(defaultCfg.uiUser, "admin");
+  assert.equal(defaultCfg.port, 4380);
 });

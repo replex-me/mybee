@@ -67,7 +67,7 @@ test("HTTP auth, CSRF, Origin, strict CSP, Zero-XSS UI, Dry-Run, and Operator MC
     // 1. Healthz minimal without sensitive fields
     const hz = await fetch(`${base}/healthz`);
     assert.equal(hz.status, 200);
-    assert.deepEqual(await hz.json(), { ok: true, service: "local-agent-kernel" });
+    assert.deepEqual(await hz.json(), { ok: true, service: "mybee" });
 
     // 2. Unauth / wrong password blocked
     assert.equal((await fetch(`${base}/api/overview`)).status, 401);
@@ -143,7 +143,7 @@ test("HTTP auth, CSRF, Origin, strict CSP, Zero-XSS UI, Dry-Run, and Operator MC
       body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
     });
     const toolsJson = await mcpList.json();
-    assert.equal(toolsJson.result.tools.length, 12);
+    assert.equal(toolsJson.result.tools.length, 14);
     for (const tool of toolsJson.result.tools) {
       assert.equal(tool.inputSchema.type, "object");
       assert.equal(tool.inputSchema.additionalProperties, false);

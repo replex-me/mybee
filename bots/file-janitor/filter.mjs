@@ -2,8 +2,11 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
-const dataDir = process.env.AGENT_KERNEL_DATA_DIR;
-const workspaceRoot = process.env.AGENT_KERNEL_WORKSPACE_ROOT || (dataDir ? path.join(dataDir, "workspace") : "");
+const dataDir = process.env.MYBEE_DATA_DIR || process.env.AGENT_KERNEL_DATA_DIR;
+const workspaceRoot =
+  process.env.MYBEE_WORKSPACE_ROOT ||
+  process.env.AGENT_KERNEL_WORKSPACE_ROOT ||
+  (dataDir ? path.join(dataDir, "workspace") : "");
 if (!dataDir || !workspaceRoot) {
   console.log("NO_REPLY");
   process.exit(0);
@@ -27,7 +30,10 @@ const sig = crypto.createHash("sha256").update(JSON.stringify(entries)).digest("
 
 const stateDir = path.join(dataDir, "state");
 fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
-const stateFile = path.join(stateDir, `${process.env.AGENT_KERNEL_FILTER_STATE_NAME || "file-janitor"}.json`);
+const stateFile = path.join(
+  stateDir,
+  `${process.env.MYBEE_FILTER_STATE_NAME || process.env.AGENT_KERNEL_FILTER_STATE_NAME || "file-janitor"}.json`,
+);
 let prev = { sig: "", seen: {} };
 if (fs.existsSync(stateFile)) {
   try {

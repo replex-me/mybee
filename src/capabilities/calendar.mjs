@@ -1,10 +1,18 @@
 import fs from "node:fs";
 import { readBoundedFileNoFollow, resolveConfinedPath, writeFileNoFollow } from "./files.mjs";
+import { normalizeSingleEmail } from "./mail.mjs";
+import {
+  insertCalendarViaGws,
+  listCalendarViaGws,
+  sanitizeHeaderSingleLine,
+  selectCalendarDriver,
+} from "./mail-drivers.mjs";
 
 /**
- * Create local calendar inspection and event proposal capabilities.
+ * Create local & Google Workspace (`gws`) calendar inspection and event proposal capabilities.
+ * @param {{ execFileFn?: Function, resolveBinFn?: Function }} [opts]
  */
-export function createCalendarCapabilities() {
+export function createCalendarCapabilities(opts = {}) {
   const calPath = (ctx) =>
     resolveConfinedPath(ctx.cfg.workspaceRoot, "inbox/calendar.json", {
       mustExist: false,
@@ -26,6 +34,18 @@ export function createCalendarCapabilities() {
         properties: { date: { type: "string", description: "조회 날짜 접두사 (YYYY-MM-DD)" } },
       },
       execute: async (input, ctx) => {
+        if (!ctx.disableLiveCalendar && selectCalendarDriver(ctx.cfg, opts) === "gws") {
+          const rawEvents = await listCalendarViaGws({ cfg: ctx.cfg, date: input?.date || "", ...opts });
+          const events = (ctx.vault ? ctx.vault.redactOutput(rawEvents) : rawEvents).slice(0, 30);
+          return {
+            data: { driver: "gws", events },
+            taintExcerpt: events
+              .map((e) => `${e.title || ""} ${e.start || ""} ${Array.isArray(e.attendees) ? e.attendees.join(",") : ""}`)
+              .join("\n")
+              .slice(0, 16384),
+            summary: `Google Calendar(gws) 일정 ${events.length}건 조회`,
+          };
+        }
         const p = calPath(ctx);
         const events = fs.lstatSync(p, { throwIfNoEntry: false }) ? JSON.parse(readBoundedFileNoFollow(p, 131072).text) : [];
         const filtered = input?.date
@@ -33,7 +53,7 @@ export function createCalendarCapabilities() {
           : events;
         const subset = filtered.slice(0, 30);
         return {
-          data: { events: subset },
+          data: { driver: "local", events: subset },
           taintExcerpt: subset.map((e) => `${e.title || ""} ${e.start || ""} ${Array.isArray(e.attendees) ? e.attendees.join(",") : ""}`).join("\n").slice(0, 16384),
           summary: `일정 ${filtered.length}건 조회`,
         };
@@ -57,21 +77,48 @@ export function createCalendarCapabilities() {
         },
       },
       execute: async (input, ctx) => {
+        const safeTitle = sanitizeHeaderSingleLine(input.title, "title");
+        const safeStart = sanitizeHeaderSingleLine(input.start, "start");
+        const safeEnd = sanitizeHeaderSingleLine(input.end, "end");
+        const safeAttendees = Array.isArray(input.attendees)
+          ? input.attendees.map((a) => normalizeSingleEmail(String(a)))
+          : [];
+
+        let deliveryMode = "local_calendar_only";
+        let remoteId = null;
+        if (!ctx.disableLiveCalendar && selectCalendarDriver(ctx.cfg, opts) === "gws") {
+          const gwsRes = await insertCalendarViaGws({
+            cfg: ctx.cfg,
+            title: safeTitle,
+            start: safeStart,
+            end: safeEnd,
+            attendees: safeAttendees,
+            ...opts,
+          });
+          deliveryMode = "gws_cli";
+          remoteId = gwsRes.remoteId;
+        }
+
         const p = calPath(ctx);
         const events = fs.lstatSync(p, { throwIfNoEntry: false }) ? JSON.parse(readBoundedFileNoFollow(p, 131072).text) : [];
         const item = {
-          id: `evt-${Date.now()}`,
-          title: String(input.title),
-          start: String(input.start),
-          end: String(input.end),
-          attendees: Array.isArray(input.attendees) ? input.attendees.map(String) : [],
+          id: remoteId || `evt-${Date.now()}`,
+          title: safeTitle,
+          start: safeStart,
+          end: safeEnd,
+          attendees: safeAttendees,
+          deliveryMode,
+          remoteId,
           createdAt: new Date().toISOString(),
         };
         events.push(item);
         writeFileNoFollow(p, JSON.stringify(events, null, 2));
         return {
-          data: { created: true, event: item },
-          summary: `일정 등록: ${item.title} (${item.start})`,
+          data: { created: true, deliveryMode, remoteId, event: item },
+          summary:
+            deliveryMode === "gws_cli"
+              ? `일정 등록 (gws_cli): ${item.title} (${item.start})`
+              : `일정 등록: ${item.title} (${item.start})`,
         };
       },
     },

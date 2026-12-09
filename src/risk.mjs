@@ -1,4 +1,5 @@
 import { normalizeSingleEmail } from "./capabilities/mail.mjs";
+import { MML_DIRECTIVE_RE } from "./capabilities/mail-drivers.mjs";
 
 const EMAIL_FIND_RE = /[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Z0-9-]+(?:\.[A-Z0-9-]+)+/gi;
 const URL_FIND_RE = /https?:\/\/[^\s"'<>]+/gi;
@@ -65,7 +66,7 @@ export function analyzeRiskSignals({ db, botId, bot, cfg, capabilityMeta, rawPay
   }
 
   // Extract external addresses/domains from rawPayload
-  const targetValues = collectTargetStrings(rawPayload);
+  const targetValues = collectTargetStrings(rawPayload, capabilityMeta?.targetFields);
   const domains = extractDomains(targetValues);
   const taintBlob = normalizeForMatch(taintedSources.map((s) => String(s.excerpt || "")).join("\n"));
 
@@ -101,6 +102,15 @@ export function analyzeRiskSignals({ db, botId, bot, cfg, capabilityMeta, rawPay
       severity: "high",
       label: `다건 대상 (${rawPayload.targets.length}건)`,
       detail: "4건 이상의 대상에 한 번에 적용됩니다.",
+    });
+  }
+
+  if (typeof rawPayload?.body === "string" && MML_DIRECTIVE_RE.test(rawPayload.body)) {
+    signals.push({
+      code: "suspicious_mml_attachment",
+      severity: "high",
+      label: "본문 내 첨부 지시문(<#part) 감지",
+      detail: "메일 본문에 파일 첨부로 오작동할 수 있는 MML 지시문(<#part / <#multipart)이 포함되어 있습니다.",
     });
   }
 
@@ -171,10 +181,11 @@ function isFeedUrlAllowed(rawUrl, bot, cfg) {
   return false;
 }
 
-function collectTargetStrings(payload) {
+function collectTargetStrings(payload, extraFields = []) {
   const out = [];
   if (!payload || typeof payload !== "object") return out;
-  for (const key of ["to", "cc", "bcc", "url", "target", "endpoint", "recipient", "attendees", "targets"]) {
+  const fields = new Set(["to", "cc", "bcc", "url", "target", "endpoint", "recipient", "attendees", "targets", ...(Array.isArray(extraFields) ? extraFields : [])]);
+  for (const key of fields) {
     const val = payload[key];
     if (typeof val === "string") out.push(val);
     else if (Array.isArray(val)) {

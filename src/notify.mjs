@@ -3,7 +3,7 @@
  * Encodes non-ASCII titles safely so Node fetch never throws ByteString header errors.
  */
 export async function sendL2PushNotification(cfg, ticket) {
-  if (!cfg.ntfyUrl) return { sent: false, skipped: "AGENT_KERNEL_NTFY_URL not configured" };
+  if (!cfg.ntfyUrl) return { sent: false, skipped: "MYBEE_NTFY_URL not configured" };
   try {
     const u = new URL(cfg.ntfyUrl);
     if (u.protocol !== "https:" && u.protocol !== "http:") {

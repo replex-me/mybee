@@ -228,6 +228,15 @@ export function openDatabase(dbPath) {
       SELECT RAISE(ABORT, 'audit_events is immutable');
     END;
 
+    CREATE TABLE IF NOT EXISTS bot_capability_overrides (
+      bot_id TEXT NOT NULL,
+      capability TEXT NOT NULL,
+      level TEXT NOT NULL,
+      actor TEXT NOT NULL DEFAULT 'human',
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (bot_id, capability)
+    );
+
     CREATE TRIGGER IF NOT EXISTS trg_audit_no_delete
     BEFORE DELETE ON audit_events
     BEGIN
@@ -237,9 +246,12 @@ export function openDatabase(dbPath) {
 
   ensureColumn(db, "bots", "config_sha256", "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, "bots", "consecutive_errors", "INTEGER NOT NULL DEFAULT 0");
+  ensureColumn(db, "bots", "was_enabled_before_kill", "INTEGER NOT NULL DEFAULT 0");
+  ensureColumn(db, "bots", "killed_by", "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, "action_tickets", "payload_hash", "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, "action_tickets", "version", "INTEGER NOT NULL DEFAULT 1");
   ensureColumn(db, "action_tickets", "pending_promote_json", "TEXT");
+  ensureColumn(db, "action_tickets", "pending_promote_hours", "INTEGER");
   ensureColumn(db, "action_tickets", "pending_note", "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, "action_tickets", "recalled_memory_ids_json", "TEXT NOT NULL DEFAULT '[]'");
   ensureColumn(db, "runs", "recalled_memory_ids_json", "TEXT NOT NULL DEFAULT '[]'");
@@ -299,6 +311,19 @@ function ensureColumn(db, table, colName, colDef) {
   }
 }
 
+const _auditRedactors = new WeakMap();
+
+/**
+ * Register a redaction function for a database handle so every `recordAudit` call scrubs secrets centrally.
+ * @param {DatabaseSync} db
+ * @param {(val: unknown) => unknown} fn
+ */
+export function setAuditRedactor(db, fn) {
+  if (db && typeof fn === "function") {
+    _auditRedactors.set(db, fn);
+  }
+}
+
 /**
  * Append a structured immutable audit entry.
  * @param {DatabaseSync} db
@@ -308,8 +333,11 @@ function ensureColumn(db, table, colName, colDef) {
  * @param {object} [detail]
  */
 export function recordAudit(db, actor, eventType, targetId = "", detail = {}) {
+  const redactor = _auditRedactors.get(db);
+  const safeTarget = redactor && typeof targetId === "string" ? String(redactor(targetId)) : targetId;
+  const safeDetail = redactor ? redactor(detail) : detail;
   const id = crypto.randomUUID();
   db.prepare(
     `INSERT INTO audit_events (id, actor, event_type, target_id, detail_json, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
-  ).run(id, actor, eventType, targetId, JSON.stringify(detail), new Date().toISOString());
+  ).run(id, actor, eventType, safeTarget, JSON.stringify(safeDetail), new Date().toISOString());
 }

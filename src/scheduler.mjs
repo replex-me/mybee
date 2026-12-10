@@ -4,11 +4,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { createRuntimeAdapterRegistry } from "./adapters/registry.mjs";
 import { getBot, listBots } from "./bot-loader.mjs";
-import { buildSanitizedCliEnv, detectClisAsync, runCliTurn } from "./cli-runner.mjs";
+import { buildSanitizedCliEnv, detectClisAsync, runCliTurn, selectAutoCli } from "./cli-runner.mjs";
 import { localDayKey } from "./config.mjs";
 import { ContextAssembler } from "./context.mjs";
 import { recordAudit, runInTx } from "./db.mjs";
-import { httpError, safeParseJson } from "./shared.mjs";
+import { httpError, resolveAndValidateLocalOllamaModel, safeParseJson } from "./shared.mjs";
 
 /**
  * Check whether a standard 5-field cron expression matches a given Date (local time),
@@ -280,6 +280,13 @@ export class BotScheduler {
         this.broker.recordUntrustedContext(sess, opts.triggerType, opts.userInstruction);
       }
 
+      for (const uc of assembled.untrustedContexts || []) {
+        this.broker.recordUntrustedContext(sess, uc.source, uc.text);
+      }
+      if (opts.untrustedSource?.text) {
+        this.broker.recordUntrustedContext(sess, opts.untrustedSource.source || "untrusted_briefing", opts.untrustedSource.text);
+      }
+
       const brokerUrl = `${this.brokerBaseUrlProvider()}/broker/mcp`;
       const prompt = buildCliPrompt({
         bot,
@@ -307,12 +314,61 @@ export class BotScheduler {
 
       this._incrementLedger(botId, day, true, false);
 
+      const assertLocalOnlyPermitted = (cliCandidate, adapterId = "native", botObj = bot) => {
+        if (botObj?.config?.allowCloud !== false) return;
+        if (adapterId === "paseo") {
+          throw new Error(`Refusing Paseo cloud adapter for local-only bot '${botId}' (allowCloud=false).`);
+        }
+        const ollamaSpec = resolveAndValidateLocalOllamaModel(
+          botObj?.config?.runtime?.model || process.env.MYBEE_OLLAMA_MODEL || process.env.AGENT_KERNEL_OLLAMA_MODEL || "llama3.2",
+        );
+        if (adapterId === "hermes") {
+          const endpoint = String(this.cfg?.hermes?.localEndpoint || "").trim();
+          let loopback = false;
+          if (endpoint) {
+            try {
+              const host = new URL(endpoint).hostname.replace(/^\[|\]$/g, "").toLowerCase();
+              loopback = host === "127.0.0.1" || host === "localhost" || host === "::1";
+            } catch {
+              loopback = false;
+            }
+          }
+          if (endpoint && !loopback) {
+            throw new Error(`Refusing non-loopback Hermes endpoint for local-only bot '${botId}' (allowCloud=false).`);
+          }
+          const isOllamaProvider = botObj?.config?.runtime?.provider === "ollama";
+          if (!isOllamaProvider && !loopback) {
+            throw new Error(`Refusing cloud Hermes runtime for local-only bot '${botId}' (allowCloud=false).`);
+          }
+          if ((isOllamaProvider || botObj?.config?.runtime?.model) && ollamaSpec.isCloud) {
+            throw new Error(`Refusing Ollama cloud model '${ollamaSpec.model}' for local-only bot '${botId}' (allowCloud=false).`);
+          }
+          return;
+        }
+        if (cliCandidate !== "ollama") {
+          throw new Error(`Refusing cloud CLI '${cliCandidate}' for local-only bot '${botId}' (allowCloud=false).`);
+        }
+        if (ollamaSpec.isCloud) {
+          throw new Error(`Refusing Ollama cloud model '${ollamaSpec.model}' for local-only bot '${botId}' (allowCloud=false).`);
+        }
+      };
+
       let selectedCli = bot.cliPrimary;
       let cliUsed = bot.cliPrimary;
-      let allowFallback = Boolean(bot.cliFallback && bot.cliFallback !== bot.cliPrimary);
+      let allowFallback = Boolean(bot.cliFallback && bot.cliFallback !== bot.cliPrimary && bot.cliPrimary !== "auto" && bot.config?.allowCloud !== false);
       let cliOut;
 
       if (this.mockCliHandler) {
+        if (selectedCli === "auto") {
+          if (bot.config?.allowCloud === false) {
+            selectedCli = "ollama";
+          } else {
+            const mockClis = this.cfg?.cliPriority || ["claude", "codex"];
+            selectedCli = mockClis[0] || "claude";
+          }
+          cliUsed = `${selectedCli} (auto)`;
+        }
+        assertLocalOnlyPermitted(selectedCli, "native", bot);
         try {
           cliOut = await runCliTurn({
             cfg: this.cfg,
@@ -321,10 +377,12 @@ export class BotScheduler {
             brokerUrl,
             runToken: sessionToken,
             signal: abortController.signal,
+            bot,
             mockHandler: this.mockCliHandler,
           });
         } catch (primaryErr) {
           if (allowFallback && (!sess || sess.stepSeq === 0) && !abortController.signal.aborted) {
+            assertLocalOnlyPermitted(bot.cliFallback, "native", bot);
             cliUsed = `${bot.cliFallback} (fallback)`;
             cliOut = await runCliTurn({
               cfg: this.cfg,
@@ -333,6 +391,7 @@ export class BotScheduler {
               brokerUrl,
               runToken: sessionToken,
               signal: abortController.signal,
+              bot,
               mockHandler: this.mockCliHandler,
             });
           } else {
@@ -356,7 +415,11 @@ export class BotScheduler {
         if (adapter.id === "native") {
           const nativeStatus = statuses.adapters.find((a) => a.id === "native");
           const clis = nativeStatus?.clis || (await detectClisAsync(this.cfg));
-          if (allowFallback) {
+          if (selectedCli === "auto") {
+            selectedCli = selectAutoCli({ bot, cfg: this.cfg, clis });
+            cliUsed = `${selectedCli} (auto)`;
+            allowFallback = false;
+          } else if (allowFallback) {
             const primaryInfo = clis.find((c) => c.id === bot.cliPrimary);
             const fallbackInfo = clis.find((c) => c.id === bot.cliFallback);
             if ((!primaryInfo?.available || !primaryInfo?.authReady) && fallbackInfo?.available && fallbackInfo?.authReady) {
@@ -365,6 +428,7 @@ export class BotScheduler {
               allowFallback = false;
             }
           }
+          assertLocalOnlyPermitted(selectedCli, "native");
           try {
             cliOut = await adapter.runTurn({
               cfg: this.cfg,
@@ -378,6 +442,7 @@ export class BotScheduler {
             });
           } catch (primaryErr) {
             if (allowFallback && (!sess || sess.stepSeq === 0) && !abortController.signal.aborted) {
+              assertLocalOnlyPermitted(bot.cliFallback, "native");
               cliUsed = `${bot.cliFallback} (fallback)`;
               cliOut = await adapter.runTurn({
                 cfg: this.cfg,
@@ -394,6 +459,11 @@ export class BotScheduler {
             }
           }
         } else {
+          if (selectedCli === "auto" && bot.config?.allowCloud === false) {
+            selectedCli = "ollama";
+          }
+          const adapterProvider = String(bot?.config?.runtime?.provider || selectedCli || "").trim().toLowerCase();
+          assertLocalOnlyPermitted(adapterProvider || selectedCli, adapter.id);
           try {
             cliOut = await adapter.runTurn({
               cfg: this.cfg,
@@ -413,6 +483,7 @@ export class BotScheduler {
               (!sess || sess.stepSeq === 0) &&
               !abortController.signal.aborted
             ) {
+              assertLocalOnlyPermitted(selectedCli, "native");
               const nativeAdapter = this.adapterRegistry.adapters.get("native");
               cliUsed = `${selectedCli} (paseo-fallback)`;
               cliOut = await nativeAdapter.runTurn({
@@ -609,7 +680,7 @@ export class BotScheduler {
    * @param {string} [actor]
    */
   async killAllBots(actor = "human") {
-    const bots = listBots(this.db);
+    const bots = listBots(this.db, { includeExternalProxies: true });
     this.db
       .prepare(
         `UPDATE bots
@@ -825,6 +896,7 @@ function extractSummaryText(stdout) {
   try {
     const parsed = JSON.parse(stdout);
     if (typeof parsed?.result === "string") return parsed.result;
+    if (typeof parsed?.response === "string") return parsed.response;
   } catch {
     // non-json CLI output
   }

@@ -67,6 +67,7 @@ export class GmaBridge {
     source = "approval_inbox",
     actor = "human",
     provenance = "human",
+    originActor = "",
     state = "active",
     rawText = "",
     meta = {},
@@ -76,6 +77,7 @@ export class GmaBridge {
     if (!cleanText) throw httpError(400, "Memory text is required.");
     const normKind = normalizeKind(kind);
     const normProv = actor === "human" || provenance === "human" ? "human" : "agent";
+    const normOrigin = String(originActor || (normProv === "human" ? "human" : actor || "agent")).slice(0, 120);
     const normState = state === "candidate" ? "candidate" : "active";
     const cleanScope = String(scope || "global").trim() || "global";
     const cleanCond = String(condition || "").trim();
@@ -90,14 +92,14 @@ export class GmaBridge {
         .prepare(
           `INSERT INTO gma_experiences (id, scope, source, actor, raw_text, metadata_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
         )
-        .run(expId, cleanScope, source, actor, rawText || cleanText, JSON.stringify(meta), now);
+        .run(expId, cleanScope, source, normOrigin || actor, rawText || cleanText, JSON.stringify(meta), now);
 
       this.db
         .prepare(
-          `INSERT INTO gma_memories (id, kind, scope, text, condition_text, provenance, state, remote_id, sync_status, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?)`,
+          `INSERT INTO gma_memories (id, kind, scope, text, condition_text, provenance, origin_actor, state, remote_id, sync_status, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?)`,
         )
-        .run(memId, normKind, cleanScope, cleanText, cleanCond, normProv, normState, initialSync, now, now);
+        .run(memId, normKind, cleanScope, cleanText, cleanCond, normProv, normOrigin, normState, initialSync, now, now);
 
       this.db
         .prepare(`INSERT INTO gma_links (id, from_id, to_id, relation, reason, created_at) VALUES (?, ?, ?, 'supports', ?, ?)`)
@@ -135,7 +137,7 @@ export class GmaBridge {
    * @param {object} params
    * @returns {object}
    */
-  proposeCandidate({ scope, kind = "observation", text, condition = "", source = "agent_tool", actor = "agent", rawText = "", meta = {} }) {
+  proposeCandidate({ scope, kind = "observation", text, condition = "", source = "agent_tool", actor = "agent", originActor = "", rawText = "", meta = {} }) {
     return this.record({
       scope,
       kind,
@@ -144,6 +146,7 @@ export class GmaBridge {
       source,
       actor,
       provenance: "agent",
+      originActor: originActor || actor || "agent",
       state: "candidate",
       rawText,
       meta,
@@ -247,8 +250,8 @@ export class GmaBridge {
 
       this.db
         .prepare(
-          `INSERT INTO gma_memories (id, kind, scope, text, condition_text, provenance, state, supersedes_id, remote_id, sync_status, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)`,
+          `INSERT INTO gma_memories (id, kind, scope, text, condition_text, provenance, origin_actor, state, supersedes_id, remote_id, sync_status, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)`,
         )
         .run(
           nextId,
@@ -257,6 +260,7 @@ export class GmaBridge {
           cleanText,
           nextCond,
           normProv,
+          existing.origin_actor || (normProv === "human" ? "human" : "agent"),
           id,
           existing.remote_id || "",
           nextSync,
@@ -343,7 +347,8 @@ export class GmaBridge {
    * @param {{ ticket: object, outcome: 'edited_approve'|'rejected', reason?: string }} params
    */
   recordTicketFeedback({ ticket, outcome, reason = "" }) {
-    const scope = `bot:${ticket.botId}`;
+    const scope = ticket.externalBotId ? `ext:${ticket.externalBotId}` : `bot:${ticket.botId}`;
+    const originActor = ticket.externalBotId ? `ext_bot:${ticket.externalBotId}` : "human";
     const cleanReason = sanitizeLine(reason, 220);
 
     if (outcome === "rejected") {
@@ -359,8 +364,9 @@ export class GmaBridge {
         source: "ticket_reject",
         actor: "human",
         provenance: "human",
+        originActor,
         rawText: JSON.stringify({ ticketId: ticket.id, rawPayload: ticket.rawPayload, reason: cleanReason }),
-        meta: { ticketId: ticket.id, capability: ticket.capability },
+        meta: { ticketId: ticket.id, capability: ticket.capability, externalBotId: ticket.externalBotId || null },
       });
     }
 
@@ -384,6 +390,7 @@ export class GmaBridge {
       source: "ticket_inline_edit",
       actor: "human",
       provenance: "human",
+      originActor,
       rawText: JSON.stringify({
         ticketId: ticket.id,
         before: ticket.rawPayload,
@@ -391,7 +398,7 @@ export class GmaBridge {
         diffSummary,
         reason: cleanReason,
       }),
-      meta: { ticketId: ticket.id, capability: ticket.capability, diffSummary },
+      meta: { ticketId: ticket.id, capability: ticket.capability, diffSummary, externalBotId: ticket.externalBotId || null },
     });
   }
 
@@ -403,14 +410,33 @@ export class GmaBridge {
    * @param {{ scope?: string, query?: string, topK?: number, hops?: number, includeRemote?: boolean, includeCandidates?: boolean }} [opts]
    * @returns {Promise<{ items: Array<object>, conflicts: Array<object>, remoteStatus: 'disabled'|'ok'|'degraded' }>}
    */
-  async recallContext({ scope = "", query = "", topK = 8, hops = 2, includeRemote = true, includeCandidates = false } = {}) {
+  async recallContext({
+    scope = "",
+    query = "",
+    topK = 8,
+    hops = 2,
+    includeRemote = true,
+    includeCandidates = false,
+    strictScopes = null,
+    includeGlobal = true,
+  } = {}) {
     const limit = Math.max(1, Math.min(25, Number(topK) || 8));
     const maxHops = Math.max(0, Math.min(3, Number(hops) || 2));
     const cleanScope = String(scope || "").trim();
     const cleanQuery = String(query || "").trim();
+    const allowedSet = Array.isArray(strictScopes)
+      ? new Set([
+          ...strictScopes.map((s) => String(s || "").trim()).filter(Boolean),
+          ...(includeGlobal ? ["global"] : []),
+        ])
+      : null;
+
+    if (allowedSet && allowedSet.size === 0) {
+      return { items: [], conflicts: [], remoteStatus: "disabled" };
+    }
 
     const tokens = extractRecallTokens(cleanQuery);
-    const localPool = this._loadLocalRecallPool(cleanScope, includeCandidates);
+    const localPool = this._loadLocalRecallPool(cleanScope, includeCandidates, allowedSet);
     const byId = new Map(localPool.map((r) => [r.id, r]));
 
     // 1. Score lexical matches (FTS5 trigram for >=3 chars + LIKE fallback for 2-char Korean terms)
@@ -508,12 +534,12 @@ export class GmaBridge {
             const neighborId = edge.from_id === node.id ? edge.to_id : edge.from_id;
             if (!neighborId || neighborId === node.id) continue;
 
-            // Load neighbor if it is a valid active human rule outside exact scope filter (connected knowledge!)
+            // Load neighbor only when allowed (respect strictScopes boundary when present)
             if (!byId.has(neighborId)) {
               const cand = this.db
                 .prepare(`SELECT * FROM gma_memories WHERE id = ? AND state = 'active' AND provenance = 'human'`)
                 .get(neighborId);
-              if (cand) byId.set(neighborId, cand);
+              if (cand && (!allowedSet || allowedSet.has(cand.scope))) byId.set(neighborId, cand);
             }
             if (!byId.has(neighborId)) continue;
 
@@ -559,6 +585,7 @@ export class GmaBridge {
         const seenNormTexts = new Set(items.map((x) => normalizeForDedup(x.text)));
 
         for (const rItem of remoteItems) {
+          if (allowedSet && !allowedSet.has(rItem.scope)) continue;
           const norm = normalizeForDedup(rItem.text);
           if (seenRemoteIds.has(rItem.remoteId) || seenNormTexts.has(norm)) continue;
           seenRemoteIds.add(rItem.remoteId);
@@ -784,9 +811,21 @@ export class GmaBridge {
     return row ? this._hydrateRow(row) : null;
   }
 
-  _loadLocalRecallPool(cleanScope, includeCandidates) {
+  _loadLocalRecallPool(cleanScope, includeCandidates, allowedSet = null) {
     const statesSql = includeCandidates ? `state IN ('active', 'candidate')` : `state = 'active'`;
     const provSql = includeCandidates ? `1=1` : `provenance = 'human'`;
+    if (allowedSet) {
+      const scopes = [...allowedSet];
+      if (scopes.length === 0) return [];
+      const placeholders = scopes.map(() => "?").join(", ");
+      return this.db
+        .prepare(
+          `SELECT * FROM gma_memories
+           WHERE ${statesSql} AND ${provSql} AND scope IN (${placeholders})
+           ORDER BY updated_at DESC LIMIT 200`,
+        )
+        .all(...scopes);
+    }
     if (cleanScope) {
       return this.db
         .prepare(
@@ -854,6 +893,7 @@ export class GmaBridge {
       text: r.text,
       condition: r.condition_text,
       provenance: r.provenance || "human",
+      originActor: r.origin_actor || "",
       state: r.state,
       supersedesId: r.supersedes_id,
       remoteId: r.remote_id || "",

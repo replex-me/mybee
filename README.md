@@ -1,6 +1,6 @@
 # MyBee
 
-> **내 PC·홈서버에 이미 설치·로그인해 둔 AI CLI(`claude`, `codex`, `gemini`, `ollama`)를 하나의 안전한 제어 평면으로 묶어 24시간 운영하는 로컬 에이전트 커널**
+> **내 PC·홈서버에 이미 설치·로그인해 둔 AI CLI(`claude`, `codex`, `gemini`, `ollama`)와 이미 사용 중인 빅테크 봇(Claude Duet·Gemini·ChatGPT·Grok 등)·폐쇄형 생활 앱(Meta Muse·Pickle)을 단일 기억(GMA)·결재함·브리핑 허브로 통합하는 오픈소스 Sovereign Operating Hub**
 
 모델의 능력이 커져도 사용자의 실제 맥락과 기준·반례를 저절로 알아차리지는 못합니다.  
 **MyBee**는 **외부 npm 의존성 0개(`dependencies: {}`)**, **내장 `node:sqlite` WAL**, **L0–L3 권한 사다리**, **Blind Vault**, **상황 맥락 조립(`ContextAssembler`)**, **근거 기반 기억(`GMA`)**을 하나로 통합한 오픈소스 로컬 에이전트 컨트롤 플레인 및 Capability Broker입니다.
@@ -11,17 +11,22 @@
 
 1. **봉인된 기본 실행 정본 + 선택적 어댑터 (`Native` / `Paseo` / `Hermes`)**  
    무인 `cron`·메신저 `gateway:*`·자동 후속 실행 `continuation`·`mcp` 및 외부 오염 입력(`hasUntrustedContext`)이 포함된 실행은 `runtime.adapter` 설정과 무관하게 **항상 `cli-runner.mjs` 봉인 실행(셸 차단 `claude --tools "" --strict-mcp-config`, `codex shell_tool=false -s read-only`, `/broker/mcp` 단일 경로)**으로 고정됩니다. 사람이 감시하며 오염되지 않은 대화형 실행(`manual`, `command`)에 한해 읽기·분석·계획은 `Paseo`(`claude --mode plan`, 빈 `0700` `--cwd` 격리, `run --no-wait`→`wait` status 검사→`stop`/`logs`, 토큰 argv 비노출), 멀티 메신저 입출력 및 로컬 루프백 모델은 `Hermes`(실험적 계약)로 선택 연결할 수 있습니다([상세 아키텍처](./docs/architecture-paseo-hermes.md), [Control Plane 매트릭스](./docs/control-plane-matrix.md)).
-   - *CLI 지원 범위*: Native는 `claude`·`codex`에서 `/broker/mcp` 전체 도구를 지원하고, `ollama`는 텍스트 프롬프트 전용, `gemini`는 설치 감지를 지원합니다. Paseo는 현재 `claude` `--mode plan`만 허용합니다.
+   - *CLI 지원 범위*: Native는 `claude`·`codex`·`gemini`(격리 `GEMINI_CLI_HOME` + `--admin-policy` + `-o json` 도구 사용 감사)에서 `/broker/mcp` 전체 도구를 지원하고, `ollama`는 텍스트 프롬프트/로컬 티어(`allowCloud: false` 격리 지원), `cli.primary: auto`는 도구 필요 여부·`allowCloud` 경계에 따라 자동 라우팅합니다. Paseo는 현재 `claude` `--mode plan`만 허용합니다.
+2. **External Cloud Bot Hub (`/ext/mcp` 분리 포트) + 폐쇄형 앱 Handoff (`handoff.app_action`)**  
+   - **완전 분리 리스너 (`MYBEE_EXT_HUB_PORT`)**: 메인 운영자 `/mcp` 포트와 완전히 분리된 별도 포트에서 `/ext/mcp`(MCP `2025-03-26` / `2025-06-18` Streamable HTTP)를 제공합니다. 메인 포트가 비인증 로컬 모드여도 외부 허브는 항상 봇별 `mb_ext_*` Bearer 토큰과 범위 제한을 fail-closed 강제합니다.
+   - **허용 5대 허브 도구**: `hub_status`, `hub_recall_principles`(엄격 스코프 격리 + 최근 24시간 결재 환류), `hub_propose_action`(L2 결재함 등록 전용, L1 승격·L3·파일삭제·재시작 영구 차단), `hub_add_briefing`(`ext_bot` 오염 격리 브리핑), `hub_propose_memory`(`candidate` 격리 저장).
+   - **폐쇄형 앱 Handoff (`handoff.app_action`)**: Meta Muse·Pickle 등 외부 MCP가 없는 앱은 인바운드 브리핑 수집과 아웃바운드 1탭 지시문(+GMA 기준 포함) 복사·HTTPS 열기·완료 확인 결재로 통합합니다.
 2. **단일 Control Plane 웹 콘솔 (`Zero-XSS` · `strict CSP`)**  
    - **Editorial Daylight / 다크 모드 + 접이식 사이드바 레일 + `⌘K` 빠른 이동**
    - **홈 결재 대기함 & 인라인 요청 입력기**: 봇 선택, Dry-Run, 바로 실행(`POST /api/command`)
    - **분할 워크스페이스**: 왼쪽 실행 과정(`steps`)·회상 기억 근거(`recalledMemories`)·비신뢰 출처(`taintedSources`), 오른쪽 작업 캔버스(메일 `Edit-in-Place`·비밀 마스킹 확인·`browser.paseo_handoff`·일정 제안·일반 L2 카드·거절 반례 기록)
    - **브리핑 모달 + ₩0 필터 깔때기 + 1클릭 Undo**: 실제 DB 집계 기반 절감 지표와 1클릭 되돌리기
-   - **루틴 · 기억(GMA) · 2단 설정 모달**: 최근 7회 결과 점, 정책 단방향 잠금, 기억 4탭(`전체`/`사용 중`/`새로 확인`/`충돌`) 양자 해소·후보 격리 채택·직전 자동 학습 되돌리기, 메신저 웹훅/L1 승격 임대 관리·실시간 `doctor`
+   - **루틴 · 기억(GMA) · 4탭 설정 모달**: 최근 7회 결과 점, 정책 단방향 잠금, 기억 4탭(`전체`/`사용 중`/`새로 확인`/`충돌`) 양자 해소·외부 봇 제안 출처 배지·직전 자동 학습 되돌리기, **외부 봇 허브**(토큰 1회 발급·SSE 점등·폐기)·메신저/푸시/커넥터 승격 임대·실시간 `doctor`
    - **전역 비상 정지 Top Bar + 2단계 해제 & 전역 5초 유예 바 + `Esc` 취소**: 기존 비활성/개별 정지 봇 상태를 보존한 채 일괄 정지 및 재가동
+   - **Calm PWA + 정확한 `/?ticket=<id>` 딥링크**: 상단 접이식 **오늘의 브리핑 바**(1탭 후속 지시), `ntfy` 딥링크(`MYBEE_PUBLIC_URL`), 14일 `HttpOnly` 기기 기억 쿠키, 정적 셸 `sw.js`를 제공합니다.
 3. **메일·캘린더 듀얼 드라이버 (`gws` + `himalaya`) · 선언형 정책 관문 · 공유 브라우저**  
    - **메일/캘린더**: `gws`(Google Workspace Gmail/Calendar — 메일 발송은 `0600` RFC 5322 `--upload`, 기타 인자 `--flag=value`)와 `himalaya`(IMAP/SMTP — 원본 RFC 5322 `message send` + `<#part` MML 첨부 차단, L2 결재 카드 경고) 및 로컬 outbox/calendar 폴백을 지원합니다.
-   - **정책 관문 & 브라우저**: 외부 CLI(`Restricted CLI`)·외부 MCP(`Upstream MCP Proxy`, 미선언 L3 차단·기본 SSRF 검사·오류 마스킹)와 Paseo 공유 브라우저 인계(`browser.paseo_handoff`, CAPTCHA/결제 L2 멈춤)를 Broker 뒤로 통합했습니다.
+   - **선언형 커넥터 (`connectors.json`) · 정책 관문 · 브라우저**: Playwright MCP·Notion·GitHub·Apple Shortcuts 등을 `connectors.json`으로 선언하면 소유자/권한(`chmod 600`)·절대경로·`-` 인자주입 차단·BlindVault 키 치환·SHA-256 변경 재승인 잠금 검증 후 Broker에 자동 등록합니다([예시 레시피](./docs/connectors.example.json)). Paseo 공유 브라우저 인계(`browser.paseo_handoff`)도 동일 L2 Inbox를 사용합니다.
 4. **0원 1차 필터 + 예산 가드**  
    상태 변화가 없으면 Stage-1 필터(`filter.mjs`)가 `NO_REPLY`를 반환해 LLM 호출·토큰 비용 `0원`으로 끝냅니다. 일일 호출 상한(`daily_run_cap`)과 연속 오류 서킷 브레이커(`max_consecutive_errors`)로 폭주를 막습니다.
 5. **Blind Credential Vault (`age` 암호화 + macOS Keychain)**  
@@ -182,7 +187,14 @@ output:
 | `MYBEE_ALLOWED_HOSTS` | `""` | DNS 리바인딩 방어용 추가 허용 `Host` 헤더 |
 | `MYBEE_GMA_MCP_URL` | `""` | 외부 `gma-hub` `/mcp` URL (선택) |
 | `MYBEE_GMA_MCP_TOKEN` | `""` | 외부 `gma-hub` Bearer 토큰 (원격 호스트 시 `https://` 필수) |
-| `MYBEE_NTFY_URL` | `""` | L2 결재 알림용 `ntfy` URL (선택) |
+| `MYBEE_NTFY_URL` | `""` | L2 결재 알림용 `ntfy` URL (민감 내용 없이 딥링크만 푸시) |
+| `MYBEE_PUBLIC_URL` | `""` | 모바일 PWA 및 `ntfy` 딥링크(`/?ticket=...`)용 공개 HTTPS URL |
+| `MYBEE_EXT_HUB_PORT` | `0` | 외부 봇 허브(`/ext/mcp`) 전용 분리 포트 (`0`이면 비활성, 메인 포트와 달라야 함) |
+| `MYBEE_EXT_HUB_PUBLIC_URL` | `""` | 외부 봇에 안내할 터널 HTTPS URL |
+| `MYBEE_EXT_HUB_ALLOWED_HOSTS` | `""` | 외부 봇 허브 전용 허용 `Host` 목록 |
+| `MYBEE_CLI_PRIORITY` | `claude,codex,gemini,ollama` | `cli.primary: auto` 라우팅 우선순위 |
+| `MYBEE_CONNECTORS_FILE` | `<dataDir>/connectors.json` | 선언형 외부 커넥터 정의 JSON 경로 |
+| `MYBEE_SESSION_COOKIE_DAYS` | `14` | 로그인 유지 `HttpOnly` 쿠키 최대 일수 (`1..30`) |
 | `MYBEE_RUNTIME_DEFAULT` | `native` | 기본 런타임 어댑터 (`native` \| `paseo` \| `hermes` \| `auto`) |
 | `MYBEE_GATEWAY_WEBHOOK_TOKEN` | `""` | `/api/gateway/inbound` 전용 Bearer 토큰 (UI/API/MCP 토큰과 분리 필수) |
 | `MYBEE_PASEO_BIN` / `_HOST` / `_HOME` | `""` | Paseo CLI 경로 · 원격 호스트 · 홈 override (선택) |

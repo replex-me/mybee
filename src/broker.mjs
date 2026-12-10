@@ -1,10 +1,11 @@
 import crypto from "node:crypto";
 import { getBot } from "./bot-loader.mjs";
-import { canonicalJson, localDayKey, sha256Hex, timingSafeEqualStr } from "./config.mjs";
+import { canonicalJson, localDayKey, localDayStartIso, sha256Hex, timingSafeEqualStr } from "./config.mjs";
 import { recordAudit, runInTx } from "./db.mjs";
 import { evaluatePolicy, inferSuggestedCondition, normalizePromoteHours, promoteTrustRule, validatePromoteSpec } from "./policy.mjs";
+import { isCapabilityPermittedForExternalBot } from "./external-hub.mjs";
 import { analyzeRiskSignals } from "./risk.mjs";
-import { CTRL_BIDI_RE, dispatchMcpCommon, extractBearerToken, httpError, safeParseJson } from "./shared.mjs";
+import { CTRL_BIDI_RE, dispatchJsonRpcWithBatch, dispatchMcpCommon, extractBearerToken, httpError, safeParseJson } from "./shared.mjs";
 import { validateCapabilityInput } from "./capabilities/index.mjs";
 
 /**
@@ -265,7 +266,13 @@ export class CapabilityBroker {
    * @param {object} rpc
    * @returns {Promise<object | null>}
    */
-  async handleMcpRequest(sess, rpc) {
+  async handleMcpRequest(sess, payload, opts = {}) {
+    return dispatchJsonRpcWithBatch(payload, (rpc) => this._handleSingleMcpRequest(sess, rpc), {
+      protocolVersion: opts?.protocolVersion,
+    });
+  }
+
+  async _handleSingleMcpRequest(sess, rpc) {
     const common = dispatchMcpCommon(rpc, { name: "mybee-broker", version: "0.2.0" });
     if (common.handled) return common.response;
     const { id, method, params } = common;
@@ -349,6 +356,7 @@ export class CapabilityBroker {
     if (Object.keys(botCapLevels).length === 0 || !Object.hasOwn(botCapLevels, capName)) {
       throw new Error(`Capability '${capName}' is not granted to bot '${sess.bot.id}'.`);
     }
+    this._assertConnectorFreshness(cap);
 
     const input = validateCapabilityInput(cap, rawArgs);
     const stepId = crypto.randomUUID();
@@ -407,6 +415,7 @@ export class CapabilityBroker {
           title: cap.title,
           summary: buildTicketSummary(cap, input),
           rawPayload: input,
+          connectorSha256: cap.connectorSha256 || "",
           riskSignals,
           evidenceRefs: sess.taintedSources.slice(-4),
           recalledMemories: sess.recalledMemories,
@@ -512,6 +521,13 @@ export class CapabilityBroker {
     if (!cap || cap.defaultLevel === "L3" || cap.hardLocked) {
       throw httpError(403, `Capability not permitted: ${row.capability}`);
     }
+    if (row.external_bot_id) {
+      if (opts.promoteCondition) {
+        throw httpError(400, "External bot tickets cannot be promoted to automatic L1 rules.");
+      }
+      this._assertExternalBotPermitsTicket(row, cap);
+    }
+    this._assertConnectorFreshness(cap, row.connector_sha256 || "");
     const botNowPre = getBot(this.db, row.bot_id);
     const botLevelPre = botNowPre?.config?.capabilityLevels?.[row.capability];
     if (!botLevelPre || botLevelPre === "L3") {
@@ -728,6 +744,10 @@ export class CapabilityBroker {
       if (!cap || cap.defaultLevel === "L3" || cap.hardLocked) {
         throw new Error(`Capability '${row.capability}' is not executable.`);
       }
+      if (row.external_bot_id) {
+        this._assertExternalBotPermitsTicket(row, cap);
+      }
+      this._assertConnectorFreshness(cap, row.connector_sha256 || "");
       const botNowExec = getBot(this.db, row.bot_id);
       const botLevelExec = botNowExec?.config?.capabilityLevels?.[row.capability];
       if (!botLevelExec || botLevelExec === "L3") {
@@ -817,7 +837,7 @@ export class CapabilityBroker {
     }
 
     // Optional narrow trust promotion (pre-validated in approveTicket; never overwrite 'executed' if post-exec insert fails)
-    if (promoteCond) {
+    if (promoteCond && !row.external_bot_id) {
       try {
         promoteTrustRule(this.db, {
           botId: row.bot_id,
@@ -836,7 +856,7 @@ export class CapabilityBroker {
 
     this.onEvent("ticket.executed", ticketObj);
 
-    if (runRow?.continue_on_approve_json && this.onContinueRun) {
+    if (!row.external_bot_id && runRow?.continue_on_approve_json && this.onContinueRun) {
       const contPromise = Promise.resolve(this.onContinueRun(row.run_id, ticketObj, execOut)).catch(() => {});
       this._inFlightExecutions.add(contPromise);
       contPromise.finally(() => this._inFlightExecutions.delete(contPromise));
@@ -955,6 +975,181 @@ export class CapabilityBroker {
   }
 
   /**
+   * Create a quarantined L2 approval ticket submitted by an External Cloud Bot via `/ext/mcp`.
+   * Always creates an isolated run (`bot_id = ext-<id>`, `continue_on_approve_json = NULL`),
+   * marks taint provenance, enforces daily proposal cap & requestKey idempotency,
+   * and NEVER executes L2/L3 directly without human Inbox approval.
+   */
+  createExternalProposal({ extBot, capability, payload, title = "", summary = "", requestKey = "" }) {
+    if (!extBot?.id) throw httpError(400, "External bot context is required.");
+    const cap = this.registry.get(capability);
+    if (!cap || !isCapabilityPermittedForExternalBot(cap)) {
+      throw httpError(403, `Capability '${capability}' cannot be proposed by external bots.`);
+    }
+    const allowedCaps = Array.isArray(extBot.allowedCapabilities) ? extBot.allowedCapabilities : [];
+    if (!allowedCaps.includes(capability)) {
+      throw httpError(403, `External bot '${extBot.id}' is not permitted to propose '${capability}'.`);
+    }
+    this._assertConnectorFreshness(cap);
+
+    const proxyBotId = `ext-${extBot.id}`;
+    const proxyBot = getBot(this.db, proxyBotId);
+    if (!proxyBot) {
+      throw httpError(409, `Proxy bot '${proxyBotId}' is missing.`);
+    }
+    if (proxyBot.killed) {
+      throw httpError(409, `External bot '${extBot.id}' is halted by kill switch.`);
+    }
+    const proxyLevel = proxyBot.config?.capabilityLevels?.[capability];
+    if (!proxyLevel || proxyLevel === "L3") {
+      throw httpError(403, `Capability '${capability}' is disabled on proxy bot '${proxyBotId}'.`);
+    }
+
+    const validatedPayload = validateCapabilityInput(cap, payload);
+    const payloadHash = sha256Hex(canonicalJson(validatedPayload));
+    const cleanReqKey = requestKey ? String(requestKey).trim().slice(0, 120) : "";
+
+    let deduplicated = false;
+    const ticket = runInTx(this.db, () => {
+      const liveExt = this.db.prepare(`SELECT enabled, revoked_at, daily_proposal_cap FROM external_bots WHERE id = ?`).get(extBot.id);
+      if (!liveExt || liveExt.enabled !== 1 || liveExt.revoked_at) {
+        throw httpError(403, `External bot '${extBot.id}' is disabled or revoked.`);
+      }
+      const globalKilled = this.db.prepare(`SELECT COUNT(*) AS cnt FROM bots WHERE killed = 1 AND killed_by = 'global'`).get()?.cnt > 0;
+      if (globalKilled) {
+        throw httpError(409, "Global kill switch is active; proposals halted.");
+      }
+
+      if (cleanReqKey) {
+        const existing = this.db
+          .prepare(`SELECT id, capability, payload_hash FROM action_tickets WHERE external_bot_id = ? AND external_request_key = ?`)
+          .get(extBot.id, cleanReqKey);
+        if (existing) {
+          if (existing.capability === capability && existing.payload_hash === payloadHash) {
+            deduplicated = true;
+            return this.getTicket(existing.id);
+          }
+          throw httpError(409, `Conflicting capability or payload for existing requestKey '${cleanReqKey}'.`);
+        }
+      }
+
+      const dayStart = localDayStartIso();
+      const todayCount =
+        this.db
+          .prepare(`SELECT COUNT(*) AS cnt FROM action_tickets WHERE external_bot_id = ? AND created_at >= ?`)
+          .get(extBot.id, dayStart)?.cnt || 0;
+      const dailyCap = Math.max(1, Number(liveExt.daily_proposal_cap || 10));
+      if (todayCount >= dailyCap) {
+        throw httpError(429, `Daily proposal cap (${dailyCap}) reached for external bot '${extBot.id}'.`);
+      }
+
+      const now = new Date().toISOString();
+      const runId = crypto.randomUUID();
+      const stepId = crypto.randomUUID();
+      const cleanTitle = String(this.vault.redactOutput(String(title || cap.title || capability).trim())).slice(0, 140);
+      const fallbackSummary = buildTicketSummary(cap, validatedPayload);
+      const cleanSummary = String(this.vault.redactOutput(String(summary || fallbackSummary).trim())).slice(0, 300);
+      const excerpt = String(this.vault.redactOutput(JSON.stringify(validatedPayload))).slice(0, 16384);
+      const taintedSources = [{ capability: `ext_mcp:${extBot.id}`, untrusted: true, excerpt }];
+
+      const riskSignals = analyzeRiskSignals({
+        db: this.db,
+        botId: proxyBotId,
+        bot: proxyBot,
+        cfg: this.cfg,
+        capabilityMeta: cap,
+        rawPayload: validatedPayload,
+        taintedSources,
+      });
+      riskSignals.unshift({
+        severity: "medium",
+        code: "EXTERNAL_BOT_PROPOSAL",
+        label: "외부 봇 제안",
+        detail: `외부 봇 '${extBot.label || extBot.name}'(${extBot.id})의 L2 승인 요청 — 실행 전 대상과 본문을 반드시 확인하세요.`,
+      });
+
+      this.db
+        .prepare(
+          `INSERT INTO runs (id, bot_id, source_external_bot_id, trigger_type, dry_run, status, cli_used, started_at, summary, tainted_sources_json, continue_on_approve_json)
+           VALUES (?, ?, ?, ?, 0, 'waiting_approval', 'external_mcp', ?, ?, ?, NULL)`,
+        )
+        .run(runId, proxyBotId, extBot.id, `ext_mcp:${extBot.id}`, now, cleanSummary, JSON.stringify(taintedSources));
+
+      const created = this._createTicket({
+        runId,
+        botId: proxyBotId,
+        capability,
+        title: cleanTitle || cap.title,
+        summary: cleanSummary || fallbackSummary,
+        rawPayload: validatedPayload,
+        connectorSha256: cap.connectorSha256 || "",
+        externalBotId: extBot.id,
+        externalRequestKey: cleanReqKey || null,
+        riskSignals,
+        evidenceRefs: taintedSources,
+        recalledMemories: [],
+      });
+
+      this._recordStep(stepId, runId, 1, capability, "L2", "waiting_approval", validatedPayload, { ticketId: created.id }, true, now);
+      recordAudit(this.db, `ext_bot:${extBot.id}`, "EXT_L2_TICKET_CREATED", created.id, {
+        capability,
+        externalBotId: extBot.id,
+        requestKey: cleanReqKey || null,
+      });
+      return created;
+    });
+
+    if (!deduplicated) {
+      this.onEvent("ticket.created", ticket);
+      Promise.resolve(this.onNotifyL2(ticket))
+        .then((nRes) => {
+          if (nRes && (nRes.error || (nRes.sent === false && !nRes.skipped))) {
+            recordAudit(this.db, "system", "L2_NOTIFY_FAILED", ticket.id, {
+              status: nRes.status || null,
+              error: nRes.error || `Push delivery failed (HTTP ${nRes.status || "unknown"})`,
+            });
+          }
+        })
+        .catch(() => {});
+    }
+    return { ticket, deduplicated };
+  }
+
+  _assertExternalBotPermitsTicket(row, cap = null) {
+    const ext = this.db.prepare(`SELECT id, enabled, revoked_at, allowed_capabilities_json FROM external_bots WHERE id = ?`).get(row.external_bot_id);
+    if (!ext || ext.enabled !== 1 || ext.revoked_at) {
+      throw httpError(409, `Execution refused: external bot '${row.external_bot_id}' is disabled or revoked.`);
+    }
+    const allowedCaps = safeParseJson(ext.allowed_capabilities_json, []);
+    if (!Array.isArray(allowedCaps) || !allowedCaps.includes(row.capability)) {
+      throw httpError(403, `Capability '${row.capability}' was revoked for external bot '${row.external_bot_id}'.`);
+    }
+    const liveCap = cap || this.registry.get(row.capability);
+    if (!isCapabilityPermittedForExternalBot(liveCap)) {
+      throw httpError(403, `Capability '${row.capability}' is no longer permitted for external bots.`);
+    }
+  }
+
+  _assertConnectorFreshness(cap, ticketSha = undefined) {
+    const capSha = String(cap?.connectorSha256 || "");
+    const tSha = ticketSha !== undefined ? String(ticketSha || "") : undefined;
+    if (tSha !== undefined && ((capSha && tSha !== capSha) || (tSha && !capSha))) {
+      throw httpError(409, "Connector definition changed since proposal; re-propose required.");
+    }
+    if (capSha) {
+      let approvedRow = null;
+      try {
+        approvedRow = this.db.prepare(`SELECT value FROM kv_meta WHERE key = 'connectors_approved_sha256'`).get();
+      } catch (err) {
+        if (!String(err?.message || "").includes("no such table")) throw err;
+      }
+      if (!approvedRow?.value || approvedRow.value !== capSha) {
+        throw httpError(409, "Connector approval was revoked or updated in DB; reload and re-approve required.");
+      }
+    }
+  }
+
+  /**
    * Hydrate an action ticket including risk signals, evidence references, and suggested narrow promotion condition.
    * @param {string} ticketId
    * @returns {object | null}
@@ -962,6 +1157,15 @@ export class CapabilityBroker {
   getTicket(ticketId) {
     const r = this.db.prepare(`SELECT * FROM action_tickets WHERE id = ?`).get(ticketId);
     return r ? this._hydrateTicketRow(r) : null;
+  }
+
+  /**
+   * Fetch single ticket by ID for deep-link (`/?ticket=<id>`) resolution, including decided/archived tickets.
+   * @param {string} ticketId
+   * @returns {object | null}
+   */
+  getTicketById(ticketId) {
+    return this.getTicket(ticketId);
   }
 
   /**
@@ -995,10 +1199,17 @@ export class CapabilityBroker {
     const rawPayload = this.vault.redactOutput(rawPayloadUnredacted);
     const editedPayload = r.edited_payload_json ? this.vault.redactOutput(JSON.parse(r.edited_payload_json)) : null;
     const executionResult = r.execution_result_json ? this.vault.redactOutput(JSON.parse(r.execution_result_json)) : null;
+    let extMeta = null;
+    if (r.external_bot_id) {
+      extMeta = this.db.prepare(`SELECT name, label FROM external_bots WHERE id = ?`).get(r.external_bot_id) || null;
+    }
     return {
       id: r.id,
       runId: r.run_id,
       botId: r.bot_id,
+      externalBotId: r.external_bot_id || null,
+      externalBotName: extMeta?.name || null,
+      externalBotLabel: extMeta?.label || null,
       capability: r.capability,
       title: this.vault.redactOutput(r.title),
       summary: this.vault.redactOutput(r.summary),
@@ -1008,7 +1219,8 @@ export class CapabilityBroker {
       riskSignals: this.vault.redactOutput(JSON.parse(r.risk_signals_json || "[]")),
       evidenceRefs: this.vault.redactOutput(JSON.parse(r.evidence_refs_json || "[]")),
       recalledMemories: this.vault.redactOutput(safeParseJson(r.recalled_memory_ids_json, [])),
-      suggestedPromotion: inferSuggestedCondition(r.capability, rawPayloadUnredacted),
+      suggestedPromotion: r.external_bot_id ? null : inferSuggestedCondition(r.capability, rawPayloadUnredacted),
+      allowPromotion: !r.external_bot_id,
       status: r.status,
       version: r.version || 1,
       countdownUntil: r.countdown_until,
@@ -1030,7 +1242,20 @@ export class CapabilityBroker {
     this.countdownTimers.clear();
   }
 
-  _createTicket({ runId, botId, capability, title, summary, rawPayload, riskSignals, evidenceRefs, recalledMemories = [] }) {
+  _createTicket({
+    runId,
+    botId,
+    capability,
+    title,
+    summary,
+    rawPayload,
+    riskSignals,
+    evidenceRefs,
+    recalledMemories = [],
+    connectorSha256 = "",
+    externalBotId = null,
+    externalRequestKey = null,
+  }) {
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
     const rawJson = JSON.stringify(rawPayload);
@@ -1038,8 +1263,8 @@ export class CapabilityBroker {
     this.db
       .prepare(
         `INSERT INTO action_tickets
-          (id, run_id, bot_id, capability, title, summary, raw_payload_json, payload_hash, version, risk_signals_json, evidence_refs_json, recalled_memory_ids_json, status, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, 'pending', ?)`,
+          (id, run_id, bot_id, capability, title, summary, raw_payload_json, payload_hash, connector_sha256, external_bot_id, external_request_key, version, risk_signals_json, evidence_refs_json, recalled_memory_ids_json, status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, 'pending', ?)`,
       )
       .run(
         id,
@@ -1050,6 +1275,9 @@ export class CapabilityBroker {
         summary,
         rawJson,
         payloadHash,
+        connectorSha256 || "",
+        externalBotId || null,
+        externalRequestKey || null,
         JSON.stringify(riskSignals || []),
         JSON.stringify(evidenceRefs || []),
         JSON.stringify(compactMemoryRefs(recalledMemories)),
@@ -1084,6 +1312,7 @@ export class CapabilityBroker {
       runId,
       botId,
       bot: sess?.bot || null,
+      tainted: Boolean(sess?.taintedSources?.length),
       onMemoriesRecalled: sess ? (items) => this.recordRecalledMemories(sess, items) : null,
       ...this.extraCtx,
     };

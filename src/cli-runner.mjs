@@ -2,7 +2,7 @@ import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { resolveBinary, spawnBoundedSubprocess } from "./shared.mjs";
+import { resolveAndValidateLocalOllamaModel, resolveBinary, spawnBoundedSubprocess } from "./shared.mjs";
 
 const CLI_CANDIDATES = [
   { id: "claude", binNames: ["claude"], versionArgs: ["--version"], paths: ["/opt/homebrew/bin/claude", "/usr/local/bin/claude"] },
@@ -21,7 +21,8 @@ const CLI_CACHE_TTL_MS = 60_000;
  */
 export function detectClis(cfg) {
   const hasClaudeTok = Boolean(cfg?.claudeOauthToken || process.env.CLAUDE_CODE_OAUTH_TOKEN);
-  const cacheKey = `${cfg?.cliHomeAllowlist?.claudeDir || ""}|${cfg?.cliHomeAllowlist?.codexDir || ""}|${hasClaudeTok ? "1" : "0"}`;
+  const hasGemKey = Boolean(cfg?.geminiApiKey || process.env.GEMINI_API_KEY);
+  const cacheKey = `${cfg?.cliHomeAllowlist?.claudeDir || ""}|${cfg?.cliHomeAllowlist?.codexDir || ""}|${cfg?.cliHomeAllowlist?.geminiDir || ""}|${hasClaudeTok ? "1" : "0"}|${hasGemKey ? "1" : "0"}`;
   const cached = _cliDetectCache.get(cacheKey);
   if (cached && Date.now() - cached.ts < CLI_CACHE_TTL_MS) {
     return cached.value;
@@ -62,7 +63,8 @@ export function detectClis(cfg) {
  */
 export async function detectClisAsync(cfg) {
   const hasClaudeTok = Boolean(cfg?.claudeOauthToken || process.env.CLAUDE_CODE_OAUTH_TOKEN);
-  const cacheKey = `${cfg?.cliHomeAllowlist?.claudeDir || ""}|${cfg?.cliHomeAllowlist?.codexDir || ""}|${hasClaudeTok ? "1" : "0"}`;
+  const hasGemKey = Boolean(cfg?.geminiApiKey || process.env.GEMINI_API_KEY);
+  const cacheKey = `${cfg?.cliHomeAllowlist?.claudeDir || ""}|${cfg?.cliHomeAllowlist?.codexDir || ""}|${cfg?.cliHomeAllowlist?.geminiDir || ""}|${hasClaudeTok ? "1" : "0"}|${hasGemKey ? "1" : "0"}`;
   const cached = _cliDetectCache.get(cacheKey);
   if (cached && Date.now() - cached.ts < CLI_CACHE_TTL_MS) {
     return cached.value;
@@ -122,6 +124,80 @@ export function buildSanitizedCliEnv(cfg, extraEnv = {}) {
   return safeEnv;
 }
 
+const GEMINI_BUILTIN_EXCLUDES = [
+  "run_shell_command",
+  "write_file",
+  "replace",
+  "read_file",
+  "list_directory",
+  "glob",
+  "grep_search",
+  "web_fetch",
+  "google_web_search",
+  "save_memory",
+];
+
+const MCP_CAPABLE_CLIS = new Set(["claude", "codex", "gemini"]);
+const LOCAL_ONLY_CLIS = new Set(["ollama"]);
+
+/**
+ * Select the best installed, authenticated CLI respecting bot tool-calling needs and `allowCloud` privacy boundaries.
+ * Never silently routes a local-only (`allowCloud: false`) bot to cloud CLIs, and never routes tool-using bots to prompt-only `ollama`.
+ * @param {{ bot: object, cfg: object, clis: Array<object> }} params
+ * @returns {string}
+ */
+export function selectAutoCli({ bot, cfg, clis }) {
+  const priority = Array.isArray(cfg?.cliPriority) && cfg.cliPriority.length > 0 ? cfg.cliPriority : ["claude", "codex", "gemini", "ollama"];
+  const needsTools = Object.keys(bot?.config?.capabilityLevels || {}).length > 0;
+  const allowCloud = bot?.config?.allowCloud !== false;
+
+  for (const id of priority) {
+    if (!allowCloud && !LOCAL_ONLY_CLIS.has(id)) continue;
+    if (needsTools && !MCP_CAPABLE_CLIS.has(id)) continue;
+    const info = (clis || []).find((c) => c.id === id);
+    if (info?.available && info?.authReady) {
+      return id;
+    }
+  }
+  if (!allowCloud) {
+    throw new Error("Local-only bot (allowCloud=false) requires local CLI readiness (e.g. ollama without MCP tools).");
+  }
+  throw new Error(
+    needsTools
+      ? "No MCP-capable ready CLI found for auto routing (tried: claude, codex, gemini)."
+      : "No ready CLI found for auto routing.",
+  );
+}
+
+/**
+ * Verify Gemini CLI `-o json` execution result for runtime errors or any non-kernel built-in tool invocation.
+ * @param {string} stdout
+ */
+export function verifyGeminiJsonOutput(stdout) {
+  let parsed = null;
+  try {
+    parsed = JSON.parse(String(stdout || ""));
+  } catch {
+    throw new Error("Gemini CLI returned non-JSON output; built-in tool audit failed.");
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Gemini CLI returned invalid JSON output; built-in tool audit failed.");
+  }
+  if (parsed?.error) {
+    throw new Error(parsed.error.message || JSON.stringify(parsed.error));
+  }
+  const byName = parsed?.stats?.tools?.byName;
+  if (byName && typeof byName === "object") {
+    for (const [toolName, stats] of Object.entries(byName)) {
+      const count = Number(stats?.count ?? stats?.calls ?? 0);
+      if (count > 0 && !toolName.startsWith("mcp_kernel_") && toolName !== "kernel") {
+        throw new Error(`Gemini CLI security violation: non-kernel tool invoked (${toolName})`);
+      }
+    }
+  }
+  return parsed;
+}
+
 /**
  * Execute an agent turn using the user's installed CLI in an isolated per-turn sandbox,
  * disabling host shell tools & unrelated user MCP servers, wiring only `/broker/mcp`.
@@ -136,7 +212,13 @@ export function buildSanitizedCliEnv(cfg, extraEnv = {}) {
  * @param {AbortSignal} [params.signal]
  * @param {Function} [params.mockHandler]
  */
-export async function runCliTurn({ cfg, cliId, prompt, brokerUrl, runToken, timeoutMs = 120000, signal, mockHandler = null }) {
+export async function runCliTurn({ cfg, cliId, prompt, brokerUrl, runToken, timeoutMs = 120000, signal, mockHandler = null, bot = null }) {
+  const ollamaSpec = resolveAndValidateLocalOllamaModel(
+    bot?.config?.runtime?.model || process.env.MYBEE_OLLAMA_MODEL || process.env.AGENT_KERNEL_OLLAMA_MODEL || "llama3.2",
+  );
+  if (cliId === "ollama" && bot?.config?.allowCloud === false && ollamaSpec.isCloud) {
+    throw new Error(`Refusing Ollama cloud model '${ollamaSpec.model}' for local-only bot (allowCloud=false).`);
+  }
   if (mockHandler) {
     return mockHandler({ cliId, prompt, brokerUrl, runToken });
   }
@@ -271,8 +353,100 @@ export async function runCliTurn({ cfg, cliId, prompt, brokerUrl, runToken, time
       });
     }
 
+    if (cliId === "gemini") {
+      const geminiHome = path.join(sandboxDir, "gemini-home");
+      const geminiCfgDir = path.join(geminiHome, ".gemini");
+      fs.mkdirSync(geminiCfgDir, { recursive: true, mode: 0o700 });
+      const srcGeminiDir = cfg?.cliHomeAllowlist?.geminiDir || path.join(os.homedir(), ".gemini");
+      for (const fname of ["oauth_creds.json", "google_accounts.json", "gemini-credentials.json", "installation_id"]) {
+        const srcFile = path.join(srcGeminiDir, fname);
+        if (fs.existsSync(srcFile)) {
+          fs.copyFileSync(srcFile, path.join(geminiCfgDir, fname));
+          fs.chmodSync(path.join(geminiCfgDir, fname), 0o600);
+        }
+      }
+
+      let selectedAuthType = null;
+      const srcSettings = path.join(srcGeminiDir, "settings.json");
+      if (fs.existsSync(srcSettings)) {
+        try {
+          const parsedUserSettings = JSON.parse(fs.readFileSync(srcSettings, "utf8"));
+          selectedAuthType = parsedUserSettings?.security?.auth?.selectedType || null;
+        } catch {
+          // ignore malformed host settings
+        }
+      }
+
+      const geminiSettings = {
+        tools: {
+          core: ["mcp_kernel_*"],
+          exclude: GEMINI_BUILTIN_EXCLUDES,
+        },
+        mcpServers: {
+          kernel: {
+            httpUrl: brokerUrl,
+            headers: {
+              Authorization: `Bearer ${runToken}`,
+            },
+            trust: true,
+          },
+        },
+        security: {
+          folderTrust: { enabled: false },
+          ...(selectedAuthType ? { auth: { selectedType: selectedAuthType } } : {}),
+        },
+      };
+      fs.writeFileSync(path.join(geminiCfgDir, "settings.json"), JSON.stringify(geminiSettings, null, 2), { mode: 0o600 });
+
+      const policyTomlPath = path.join(sandboxDir, "admin-policy.toml");
+      fs.writeFileSync(
+        policyTomlPath,
+        [
+          "[[rule]]",
+          'toolName = "*"',
+          'mcpName = "kernel"',
+          'decision = "allow"',
+          "priority = 900",
+          "",
+          "[[rule]]",
+          'toolName = "*"',
+          'decision = "deny"',
+          "priority = 100",
+          "",
+        ].join("\n"),
+        { mode: 0o600 },
+      );
+
+      const geminiApiKey = cfg?.geminiApiKey || process.env.GEMINI_API_KEY || "";
+      const args = [
+        "--prompt",
+        "",
+        "--output-format",
+        "json",
+        "--allowed-mcp-server-names",
+        "kernel",
+        "--admin-policy",
+        policyTomlPath,
+        "--skip-trust",
+      ];
+      const res = await spawnIsolatedChild({
+        bin: detected.binPath,
+        args,
+        cwd: sandboxDir,
+        env: buildSanitizedCliEnv(cfg, {
+          GEMINI_CLI_HOME: geminiHome,
+          ...(geminiApiKey ? { GEMINI_API_KEY: geminiApiKey } : {}),
+        }),
+        stdinText: prompt,
+        timeoutMs,
+        signal,
+      });
+      verifyGeminiJsonOutput(res.stdout);
+      return res;
+    }
+
     if (cliId === "ollama") {
-      const args = ["run", process.env.MYBEE_OLLAMA_MODEL || process.env.AGENT_KERNEL_OLLAMA_MODEL || "llama3.2"];
+      const args = ["run", ollamaSpec.model];
       return await spawnIsolatedChild({
         bin: detected.binPath,
         args,
@@ -371,6 +545,18 @@ function inspectAuthState(cliId, cfg, installed) {
     const codexDir = cfg?.cliHomeAllowlist?.codexDir || path.join(os.homedir(), ".codex");
     const hasAuth = fs.existsSync(path.join(codexDir, "auth.json"));
     return hasAuth ? { authReady: true, authHint: "Codex auth.json 확인됨" } : { authReady: false, authHint: "로그인 필요: codex login" };
+  }
+  if (cliId === "gemini") {
+    if (cfg?.geminiApiKey || process.env.GEMINI_API_KEY) {
+      return { authReady: true, authHint: "Gemini API 키 확인됨" };
+    }
+    const geminiDir = cfg?.cliHomeAllowlist?.geminiDir || path.join(os.homedir(), ".gemini");
+    const hasOauth =
+      fs.existsSync(path.join(geminiDir, "oauth_creds.json")) ||
+      fs.existsSync(path.join(geminiDir, "gemini-credentials.json"));
+    return hasOauth
+      ? { authReady: true, authHint: "Gemini CLI OAuth 인증 확인됨" }
+      : { authReady: false, authHint: "로그인 필요: gemini 실행 후 Google 로그인" };
   }
   if (cliId === "ollama") {
     return { authReady: true, authHint: "로컬 모델 (API 키 불필요)" };

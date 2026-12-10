@@ -8,6 +8,7 @@ import {
   fmtRelTime,
   formatLeaseLabel,
   getDraftForTicket,
+  goHome,
   handleApproveTicket,
   handleCancelCountdown,
   handleRejectTicket,
@@ -16,13 +17,16 @@ import {
   isImeEvent,
   openCmdkModal,
   openModal,
+  openSettingsModal,
   openWorkspaceForTicket,
   refreshAll,
+  reloadMemories,
   runSafe,
   showToast,
   state,
   triggerRender,
   validateSafeExternalUrl,
+  validateSafeHttpsUrl,
 } from "/state.js";
 
 function renderFoldDetails(foldKey, defaultOpen, summaryText, children) {
@@ -48,10 +52,72 @@ function renderFoldDetails(foldKey, defaultOpen, summaryText, children) {
 export function capabilityVisual(capName) {
   if (capName === "mail.send") return { iconName: "mail", cls: "is-mail", label: "이메일 발송" };
   if (capName === "browser.paseo_handoff") return { iconName: "globe", cls: "is-browser", label: "공유 브라우저 인계" };
+  if (capName === "handoff.app_action") return { iconName: "external", cls: "is-browser", label: "외부 앱 인계" };
   if (capName === "calendar.propose_event") return { iconName: "calendar", cls: "", label: "일정 등록" };
   if (capName === "files.delete") return { iconName: "trash", cls: "is-danger", label: "파일 삭제" };
   if (capName === "system.restart_service") return { iconName: "server", cls: "is-danger", label: "서비스 재시작" };
   return { iconName: "shield", cls: "", label: capName };
+}
+
+function renderTodayBriefingBar() {
+  const todayDigests = state.digest?.todayDigests || [];
+  if (todayDigests.length === 0) return null;
+  const latest = todayDigests[0];
+
+  return el("div", { className: "home-briefing-bar" }, [
+    el("div", { className: "between" }, [
+      el("div", { className: "home-briefing-head" }, [
+        el("span", { className: "tag tag-info", textContent: `오늘의 브리핑 ${todayDigests.length}건` }),
+        el("span", {
+          className: "home-briefing-preview",
+          textContent: `${latest.sourceLabel || latest.bot_id}: ${latest.title}`,
+        }),
+      ]),
+      el("button", {
+        id: "homeBriefingToggleBtn",
+        type: "button",
+        className: "btn btn-ghost btn-sm",
+        "aria-expanded": String(Boolean(state.briefingExpanded)),
+        textContent: state.briefingExpanded ? "접기" : "펼쳐 보기",
+        onClick: () => {
+          state.briefingExpanded = !state.briefingExpanded;
+          triggerRender();
+        },
+      }),
+    ]),
+    state.briefingExpanded
+      ? el(
+          "div",
+          { className: "home-briefing-list" },
+          todayDigests.slice(0, 5).map((d) => {
+            const quickPrompt = d.suggestedAction?.prompt || `${d.title} 내용을 검토해 후속 조치를 준비해 줘`;
+            return el("div", { className: "home-briefing-item" }, [
+              el("div", { className: "col-tight flex-1" }, [
+                el("div", { className: "row" }, [
+                  el("span", { className: "tag", textContent: d.sourceLabel || d.bot_id }),
+                  el("span", { className: "bold", textContent: d.title }),
+                  el("span", { className: "muted", textContent: fmtRelTime(d.created_at) }),
+                ]),
+                el("div", { className: "muted", textContent: String(d.summary_md || "").slice(0, 220) }),
+              ]),
+              el("button", {
+                type: "button",
+                className: "btn btn-sm",
+                textContent: d.suggestedAction?.label || "바로 시키기",
+                onClick: () => {
+                  state.homePrompt = quickPrompt;
+                  state.homePromptDigestId = d.id;
+                  state.briefingExpanded = false;
+                  triggerRender();
+                  setTimeout(() => document.getElementById("homePromptInput")?.focus(), 15);
+                  showToast("브리핑 기반 작업을 입력창에 채웠습니다.");
+                },
+              }),
+            ]);
+          }),
+        )
+      : null,
+  ]);
 }
 
 export function renderHomeView() {
@@ -68,6 +134,14 @@ export function renderHomeView() {
           state.inbox.map((ticket) => {
             const vis = capabilityVisual(ticket.capability);
             const highRisk = (ticket.riskSignals || []).some((s) => s.severity === "high");
+            const sourceTag = ticket.externalBotId
+              ? ticket.externalBotLabel || ticket.externalBotName || ticket.externalBotId
+              : ticket.botId;
+            const statusTag = highRisk
+              ? el("span", { className: "tag tag-danger", textContent: "위험 확인 필요" })
+              : ticket.status === "countdown"
+                ? el("span", { className: "tag tag-warn", textContent: "유예 중" })
+                : null;
             return el(
               "button",
               {
@@ -81,9 +155,8 @@ export function renderHomeView() {
                   el("div", { className: "home-row-text" }, [
                     el("div", { className: "home-row-title-line" }, [
                       el("span", { className: "home-row-title", textContent: ticket.title || ticket.summary }),
-                      el("span", { className: "tag", textContent: ticket.botId }),
-                      highRisk ? el("span", { className: "tag tag-danger", textContent: "위험 확인 필요" }) : null,
-                      ticket.status === "countdown" ? el("span", { className: "tag tag-warn", textContent: "유예 중" }) : null,
+                      el("span", { className: `tag ${ticket.externalBotId ? "tag-info" : ""}`, textContent: sourceTag }),
+                      statusTag,
                     ]),
                     el("div", {
                       className: "home-row-sub",
@@ -92,7 +165,10 @@ export function renderHomeView() {
                   ]),
                 ]),
                 el("div", { className: "home-row-right" }, [
-                  el("span", { className: "home-row-cta" }, [el("span", { textContent: "검토하기" }), icon("arrowRight", 14)]),
+                  el("span", { className: "home-row-cta" }, [
+                    el("span", { textContent: ticket.capability === "handoff.app_action" ? "앱에서 처리" : "검토하기" }),
+                    icon("arrowRight", 14),
+                  ]),
                 ]),
               ],
             );
@@ -103,8 +179,29 @@ export function renderHomeView() {
           el("div", { className: "bold", textContent: "지금 결정할 L2 결재가 없습니다 — Inbox Zero" }),
           el("div", {
             className: "muted",
-            textContent: "외부 이메일 발송, 공유 브라우저 보안·로그인 인계, 파일 삭제처럼 승인이 필요할 때만 멈춥니다.",
+            textContent: "외부 이메일 발송, 외부 앱 작업 인계, 파일 삭제처럼 승인이 필요할 때만 멈춥니다.",
           }),
+          (counts.memoriesCandidate || 0) > 0
+            ? el("button", {
+                type: "button",
+                className: "btn btn-sm",
+                textContent: `오늘 배운 기준 후보 ${counts.memoriesCandidate}건 확인하기 →`,
+                onClick: () => {
+                  state.view = "memory";
+                  state.memoryFilter.state = "candidate";
+                  state.memoryFilter.offset = 0;
+                  reloadMemories();
+                },
+              })
+            : (counts.externalBotsActive || 0) === 0 && (counts.botsEnabled || 0) <= 1
+              ? el("button", {
+                  id: "homeQuickSetupBtn",
+                  type: "button",
+                  className: "btn btn-sm",
+                  textContent: "3분 만에 외부 봇 · 모바일 푸시 연결하기 →",
+                  onClick: () => openSettingsModal("hub"),
+                })
+              : null,
         ]);
 
   const botSelect = el(
@@ -165,6 +262,9 @@ export function renderHomeView() {
       value: state.homePrompt,
       onInput: (e) => {
         state.homePrompt = e.target.value;
+        if (!state.homePrompt.trim()) {
+          state.homePromptDigestId = null;
+        }
       },
     }),
     el("div", { className: "prompt-foot" }, [
@@ -217,6 +317,7 @@ export function renderHomeView() {
         el("h1", { className: "home-greeting", textContent: "무엇을 대신 처리할까요?" }),
         el("p", { className: "home-sub", textContent: "실제 승인·개입이 필요한 일만 결재함에 올라옵니다." }),
       ]),
+      renderTodayBriefingBar(),
       el("div", { className: "home-section-head" }, [
         el("span", {
           className: "section-label",
@@ -243,10 +344,27 @@ export function renderWorkspaceView() {
   const cachedRunObj = state.selectedRunId ? state.runCache.get(state.selectedRunId) : null;
   const run = cachedRunObj?.run || null;
   const runTickets = cachedRunObj?.tickets || [];
-  const displayTicket = activeTicket || (runTickets.find((t) => t.id === state.selectedTicketId) || runTickets[0]) || null;
+  const deepLinkedMatch =
+    state.deepLinkTicket && state.deepLinkTicket.id === state.selectedTicketId ? state.deepLinkTicket : null;
+  const displayTicket =
+    activeTicket || deepLinkedMatch || (runTickets.find((t) => t.id === state.selectedTicketId) || runTickets[0]) || null;
+
+  if (!displayTicket && !run && state.deepLinkError) {
+    return el("div", { className: "page-scroll" }, [
+      el("div", { className: "home-wrap" }, [
+        el("div", { className: "canvas-card" }, [
+          el("div", { className: "bold", textContent: "요청하신 결재 티켓을 찾을 수 없습니다" }),
+          el("p", { className: "muted", textContent: state.deepLinkError }),
+          el("button", { type: "button", className: "btn btn-primary btn-sm", textContent: "홈 · 결재함으로 이동", onClick: goHome }),
+        ]),
+      ]),
+    ]);
+  }
 
   const title = displayTicket?.title || run?.summary || run?.botId || "작업 상세";
-  const botId = displayTicket?.botId || run?.botId || state.homeBotId;
+  const botId = displayTicket?.externalBotId
+    ? displayTicket.externalBotLabel || displayTicket.externalBotName || displayTicket.externalBotId
+    : displayTicket?.botId || run?.botId || state.homeBotId;
   const taintedList = run?.taintedSources || displayTicket?.evidenceRefs || [];
   const recalledList = (run?.recalledMemories?.length ? run.recalledMemories : displayTicket?.recalledMemories) || [];
   const stepsList = run?.steps || [];
@@ -256,10 +374,7 @@ export function renderWorkspaceView() {
     el("button", {
       type: "button",
       className: "btn btn-ghost btn-sm",
-      onClick: () => {
-        state.view = "home";
-        triggerRender();
-      },
+      onClick: goHome,
     }, [icon("arrowLeft", 15), el("span", { textContent: "홈" })]),
     el("span", { className: "ws-title flex-1", textContent: title }),
     el("span", { className: "tag", textContent: botId || "-" }),
@@ -292,10 +407,7 @@ export function renderWorkspaceView() {
         el("button", {
           type: "button",
           className: "btn btn-ghost btn-sm",
-          onClick: () => {
-            state.view = "home";
-            triggerRender();
-          },
+          onClick: goHome,
         }, [icon("arrowLeft", 15), el("span", { textContent: "홈" })]),
         el("span", { className: "ws-title", textContent: title }),
       ]),
@@ -457,8 +569,8 @@ function renderTicketCanvasCard(ticket) {
         ...signals.map((sig) =>
           el("span", {
             className: `tag ${sig.severity === "high" ? "tag-danger" : sig.severity === "medium" ? "tag-warn" : ""}`,
-            textContent: sig.label,
-            title: sig.detail,
+            textContent: sig.label || sig.message || sig.code || "위험 신호",
+            title: sig.detail || sig.message || "",
           }),
         ),
       ]),
@@ -467,7 +579,8 @@ function renderTicketCanvasCard(ticket) {
   );
 
   const dirtyBadge = el("span", { className: "tag tag-info", textContent: "수정됨 — 승인 시 교정 학습", hidden: !isDraftModified(ticket) });
-  let curPromoteCond = computeSuggestedPromotion(ticket, getDraftForTicket(ticket));
+  const promotionAllowed = ticket.allowPromotion !== false;
+  let curPromoteCond = promotionAllowed ? computeSuggestedPromotion(ticket, getDraftForTicket(ticket)) : null;
   const promoteCheckbox = el("input", {
     type: "checkbox",
     checked: Boolean(state.promoteChecked.get(ticket.id) && curPromoteCond),
@@ -487,6 +600,7 @@ function renderTicketCanvasCard(ticket) {
 
   const onDraftChange = () => {
     dirtyBadge.hidden = !isDraftModified(ticket);
+    if (!promotionAllowed) return;
     const nextCond = computeSuggestedPromotion(ticket, getDraftForTicket(ticket));
     if (JSON.stringify(nextCond) !== JSON.stringify(curPromoteCond)) {
       curPromoteCond = nextCond;
@@ -503,6 +617,8 @@ function renderTicketCanvasCard(ticket) {
     parts.push(renderMailTicketBody(ticket, dirtyBadge, onDraftChange));
   } else if (ticket.capability === "browser.paseo_handoff") {
     parts.push(renderBrowserHandoffBody(ticket));
+  } else if (ticket.capability === "handoff.app_action") {
+    parts.push(renderAppHandoffBody(ticket));
   } else if (ticket.capability === "calendar.propose_event") {
     parts.push(renderCalendarTicketBody(ticket, dirtyBadge, onDraftChange));
   } else {
@@ -547,14 +663,25 @@ function renderTicketCanvasCard(ticket) {
             state.approveNoteMap.set(ticket.id, e.target.value);
           },
         }),
-        promoteWrap,
+        !promotionAllowed
+          ? el("div", { className: "muted", textContent: "외부 봇이 제안한 요청은 매번 대표자가 직접 확인 후 승인합니다." })
+          : promoteWrap,
         el("div", { className: "between" }, [
           el("div", { className: "row" }, [
             el("button", {
               type: "button",
               className: "btn btn-primary btn-cta-main",
-              textContent: ticket.capability === "browser.paseo_handoff" ? "직접 확인 완료 · 인계 승인" : "5초 유예 후 승인",
-              onClick: () => handleApproveTicket(ticket, ticket.capability === "browser.paseo_handoff" ? 0 : 5000),
+              textContent:
+                ticket.capability === "browser.paseo_handoff"
+                  ? "직접 확인 완료 · 인계 승인"
+                  : ticket.capability === "handoff.app_action"
+                    ? "외부 앱 처리 완료 확인"
+                    : "5초 유예 후 승인",
+              onClick: () =>
+                handleApproveTicket(
+                  ticket,
+                  ticket.capability === "browser.paseo_handoff" || ticket.capability === "handoff.app_action" ? 0 : 5000,
+                ),
             }),
             el("button", {
               type: "button",
@@ -590,6 +717,23 @@ function renderTicketCanvasCard(ticket) {
               ]),
             ])
           : null,
+      ]),
+    );
+  } else if (ticket.status === "failed" || ticket.status === "outcome_unknown" || ticket.status === "rejected" || ticket.status === "cancelled") {
+    const errDetail = ticket.executionResult?.error || ticket.decisionReason || `처리 상태: ${ticket.status}`;
+    parts.push(
+      el("div", { className: "redact-overlay-band" }, [
+        el("strong", {
+          textContent:
+            ticket.status === "rejected"
+              ? "거절됨"
+              : ticket.status === "outcome_unknown"
+                ? "실행 결과 확인 필요"
+                : ticket.status === "cancelled"
+                  ? "취소됨"
+                  : "실행 실패",
+        }),
+        el("span", { textContent: errDetail }),
       ]),
     );
   } else {
@@ -706,6 +850,74 @@ function renderMailTicketBody(ticket, dirtyBadge, onDraftChange = null) {
   ]);
 
   return el("div", { className: "col" }, [tabBar, safetyPanel, editPanel]);
+}
+
+function renderAppHandoffBody(ticket) {
+  const payload = ticket.effectivePayload || ticket.rawPayload || {};
+  const safeHref = payload.url ? validateSafeHttpsUrl(payload.url) : null;
+  const gmaPool =
+    state.activeGmaRules?.length > 0
+      ? state.activeGmaRules
+      : (state.memories || []).filter((m) => m.state === "active");
+  const gmaTopRules = gmaPool.slice(0, 3).map((m) => `- ${m.text}`);
+
+  const buildCopyText = () => {
+    const base = String(payload.instruction || "").trim();
+    if (!state.includeGmaInHandoffCopy || gmaTopRules.length === 0) return base;
+    return `${base}\n\n[내 판단 기준(MyBee GMA)]\n${gmaTopRules.join("\n")}`;
+  };
+
+  return el("div", { className: "col" }, [
+    el("div", { className: "inline-edit-box" }, [
+      el("div", { className: "between" }, [
+        el("span", { className: "bold", textContent: `외부 앱 인계: ${payload.app || "app"}` }),
+        el("span", { className: "tag tag-info", textContent: "1탭 복사 · 완료 확인" }),
+      ]),
+      payload.reason ? el("div", { className: "muted", textContent: `이유: ${payload.reason}` }) : null,
+    ]),
+    el("div", { className: "col-tight" }, [
+      el("span", { className: "section-label", textContent: "전달할 지시문 전문" }),
+      el("pre", { className: "mono-pre", textContent: payload.instruction || "" }),
+    ]),
+    el("div", { className: "between" }, [
+      el("label", { className: "checkbox-inline" }, [
+        el("input", {
+          type: "checkbox",
+          checked: state.includeGmaInHandoffCopy,
+          onChange: (e) => {
+            state.includeGmaInHandoffCopy = e.target.checked;
+            triggerRender();
+          },
+        }),
+        el("span", { textContent: `내 GMA 기준(${gmaTopRules.length}건) 함께 복사` }),
+      ]),
+      el("div", { className: "row" }, [
+        el("button", {
+          id: "handoffCopyBtn",
+          type: "button",
+          className: "btn btn-sm",
+          onClick: async () => {
+            try {
+              await navigator.clipboard.writeText(buildCopyText());
+              showToast("지시문과 판단 기준을 클립보드에 복사했습니다.");
+            } catch {
+              showToast("클립보드 복사를 사용할 수 없습니다.");
+            }
+          },
+        }, [icon("copy", 13), el("span", { textContent: "지시문 복사" })]),
+        safeHref
+          ? el("a", {
+              className: "btn btn-sm btn-primary",
+              href: safeHref,
+              target: "_blank",
+              rel: "noopener noreferrer",
+            }, [el("span", { textContent: "HTTPS 앱 열기" }), icon("external", 13)])
+          : payload.url
+            ? el("span", { className: "tag tag-danger", textContent: "허용되지 않은 URL 형식" })
+            : null,
+      ]),
+    ]),
+  ]);
 }
 
 function renderBrowserHandoffBody(ticket) {

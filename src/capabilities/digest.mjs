@@ -16,9 +16,10 @@ export function createDigestCapabilities() {
         additionalProperties: false,
         required: ["title", "summary"],
         properties: {
-          title: { type: "string", description: "브리핑 항목 제목" },
-          summary: { type: "string", description: "브리핑 본문 요약" },
+          title: { type: "string", maxLength: 140, description: "브리핑 항목 제목" },
+          summary: { type: "string", maxLength: 4000, description: "브리핑 본문 요약" },
           slot: { type: "string", enum: ["morning", "evening"], description: "정시 브리핑 시간대" },
+          suggestedPrompt: { type: "string", maxLength: 400, description: "브리핑에서 1탭 실행할 후속 지시문 (선택)" },
         },
       },
       execute: async (input, ctx) => {
@@ -29,12 +30,19 @@ export function createDigestCapabilities() {
         const rawSummary = String(input.summary).slice(0, 4000);
         const safeTitle = ctx.vault ? String(ctx.vault.redactOutput(rawTitle)) : rawTitle;
         const safeSummary = ctx.vault ? String(ctx.vault.redactOutput(rawSummary)) : rawSummary;
+        const sourceKind = ctx.tainted ? "local_untrusted" : "local";
+        const suggestedActionJson = input.suggestedPrompt
+          ? JSON.stringify({
+              label: "후속 작업 시키기",
+              prompt: ctx.vault ? String(ctx.vault.redactOutput(String(input.suggestedPrompt).slice(0, 400))) : String(input.suggestedPrompt).slice(0, 400),
+            })
+          : null;
         ctx.db
           .prepare(
-            `INSERT INTO digest_items (id, run_id, bot_id, digest_slot, title, summary_md, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?)`,
+            `INSERT INTO digest_items (id, run_id, bot_id, digest_slot, title, summary_md, source_kind, suggested_action_json, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           )
-          .run(id, ctx.runId, ctx.botId, slot, safeTitle, safeSummary, now);
+          .run(id, ctx.runId, ctx.botId, slot, safeTitle, safeSummary, sourceKind, suggestedActionJson, now);
         return {
           data: { digestId: id, slot, title: safeTitle },
           summary: `정시 브리핑(${slot}) 항목 추가: ${safeTitle}`,

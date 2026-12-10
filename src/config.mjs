@@ -31,6 +31,22 @@ export function loadConfig(env = process.env) {
     );
   }
 
+  const extHubHost = (envPick(env, "EXT_HUB_HOST") || "127.0.0.1").trim();
+  const extHubPortRaw = envPick(env, "EXT_HUB_PORT");
+  const extHubPortStr = extHubPortRaw !== undefined ? String(extHubPortRaw).trim() : "0";
+  const extHubPort = Number(extHubPortStr);
+  if (!extHubPortStr || !Number.isInteger(extHubPort) || extHubPort < 0 || extHubPort > 65535) {
+    throw new Error(`Invalid MYBEE_EXT_HUB_PORT: ${extHubPortStr}`);
+  }
+  if (extHubPort > 0 && port > 0 && extHubPort === port) {
+    throw new Error(`Security invariant violated: MYBEE_EXT_HUB_PORT (${extHubPort}) must differ from MYBEE_PORT (${port}).`);
+  }
+  if (extHubPort > 0 && !LOOPBACK_HOSTS.has(extHubHost) && !allowRemoteHttp) {
+    throw new Error(
+      `Refusing plain HTTP bind on non-loopback MYBEE_EXT_HUB_HOST '${extHubHost}' without TLS termination flag MYBEE_ALLOW_REMOTE_HTTP=1`,
+    );
+  }
+
   const explicitDataDir = envPick(env, "DATA_DIR");
   const defaultMyBeeDir = path.join(os.homedir(), ".mybee");
   const legacyKernelDir = path.join(os.homedir(), ".local-agent-kernel");
@@ -91,6 +107,76 @@ export function loadConfig(env = process.env) {
   const allowedHosts = new Set(
     parseList(envPick(env, "ALLOWED_HOSTS")).map((h) => h.toLowerCase()),
   );
+
+  const publicUrl = normalizePublicBaseUrl(envPick(env, "PUBLIC_URL"), "MYBEE_PUBLIC_URL");
+  if (publicUrl) {
+    const pubParsed = new URL(publicUrl);
+    if (!requireAuth && !isLoopbackHost(pubParsed.hostname)) {
+      throw new Error("Refusing non-loopback MYBEE_PUBLIC_URL while MYBEE_REQUIRE_AUTH is disabled.");
+    }
+    if (pubParsed.protocol !== "https:" && !isLoopbackHost(pubParsed.hostname)) {
+      throw new Error(`Remote MYBEE_PUBLIC_URL must use https:// (got ${publicUrl})`);
+    }
+    if (requireAuth) {
+      allowedOrigins.add(pubParsed.origin);
+      allowedHosts.add(pubParsed.host.toLowerCase());
+    }
+  }
+
+  const extHubAllowedOrigins = new Set(
+    extHubPort > 0
+      ? [
+          `http://127.0.0.1:${extHubPort}`,
+          `http://localhost:${extHubPort}`,
+          `http://[::1]:${extHubPort}`,
+        ]
+      : [],
+  );
+  for (const rawOrigin of parseList(envPick(env, "EXT_HUB_ALLOWED_ORIGINS"))) {
+    if (rawOrigin === "*" || rawOrigin.toLowerCase() === "null") {
+      throw new Error(`Forbidden wildcard or null entry in MYBEE_EXT_HUB_ALLOWED_ORIGINS: ${rawOrigin}`);
+    }
+    let parsed;
+    try {
+      parsed = new URL(rawOrigin);
+    } catch {
+      throw new Error(`Invalid origin URL in MYBEE_EXT_HUB_ALLOWED_ORIGINS: ${rawOrigin}`);
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new Error(`Unsupported origin scheme in MYBEE_EXT_HUB_ALLOWED_ORIGINS: ${rawOrigin}`);
+    }
+    extHubAllowedOrigins.add(parsed.origin);
+  }
+  const extHubAllowedHosts = new Set(
+    parseList(envPick(env, "EXT_HUB_ALLOWED_HOSTS")).map((h) => h.toLowerCase()),
+  );
+  const extHubPublicUrl = normalizePublicBaseUrl(envPick(env, "EXT_HUB_PUBLIC_URL"), "MYBEE_EXT_HUB_PUBLIC_URL");
+  if (extHubPublicUrl) {
+    const extPubParsed = new URL(extHubPublicUrl);
+    if (extPubParsed.protocol !== "https:" && !isLoopbackHost(extPubParsed.hostname)) {
+      throw new Error(`Remote MYBEE_EXT_HUB_PUBLIC_URL must use https:// (got ${extHubPublicUrl})`);
+    }
+    extHubAllowedHosts.add(extPubParsed.host.toLowerCase());
+    extHubAllowedOrigins.add(extPubParsed.origin);
+  }
+
+  const cliPriorityRaw = parseList(envPick(env, "CLI_PRIORITY")).map((s) => s.toLowerCase());
+  const validClis = new Set(["claude", "codex", "gemini", "ollama"]);
+  const cliPriority = (cliPriorityRaw.length ? cliPriorityRaw : ["claude", "codex", "gemini", "ollama"]).filter((c) =>
+    validClis.has(c),
+  );
+  if (cliPriority.length === 0) cliPriority.push("claude", "codex", "gemini", "ollama");
+
+  const connectorsFile = path.resolve(envPick(env, "CONNECTORS_FILE") || path.join(dataDir, "connectors.json"));
+  let sessionCookieDays = 14;
+  const cookieDaysRaw = envPick(env, "SESSION_COOKIE_DAYS");
+  if (cookieDaysRaw !== undefined && String(cookieDaysRaw).trim() !== "") {
+    const parsedDays = Number(String(cookieDaysRaw).trim());
+    if (!Number.isInteger(parsedDays) || parsedDays < 1 || parsedDays > 30) {
+      throw new Error(`Invalid MYBEE_SESSION_COOKIE_DAYS (must be integer 1..30): ${cookieDaysRaw}`);
+    }
+    sessionCookieDays = parsedDays;
+  }
 
   const gmaUrl = validateOptionalServiceUrl((envPick(env, "GMA_MCP_URL") || "").trim(), (envPick(env, "GMA_MCP_TOKEN") || "").trim(), "MYBEE_GMA_MCP_URL");
   const gmaToken = (envPick(env, "GMA_MCP_TOKEN") || "").trim();
@@ -172,6 +258,15 @@ export function loadConfig(env = process.env) {
     host,
     port,
     requireAuth,
+    extHubHost,
+    extHubPort,
+    extHubAllowedOrigins,
+    extHubAllowedHosts,
+    extHubPublicUrl,
+    publicUrl,
+    cliPriority,
+    connectorsFile,
+    sessionCookieDays,
     dataDir,
     botsDir,
     workspaceRoot,
@@ -197,8 +292,10 @@ export function loadConfig(env = process.env) {
     cliHomeAllowlist: {
       claudeDir: envPick(env, "CLAUDE_HOME") || "",
       codexDir: envPick(env, "CODEX_HOME") || "",
+      geminiDir: envPick(env, "GEMINI_HOME") || "",
     },
     claudeOauthToken: (env.CLAUDE_CODE_OAUTH_TOKEN || "").trim(),
+    geminiApiKey: (env.GEMINI_API_KEY || "").trim(),
     allowedRestartServices: parseList(envPick(env, "ALLOWED_SERVICES")),
     runtimeDefault,
     gatewayToken,
@@ -326,6 +423,24 @@ export function canonicalJson(val) {
  */
 export function sha256Hex(val) {
   return crypto.createHash("sha256").update(String(val), "utf8").digest("hex");
+}
+
+function normalizePublicBaseUrl(rawVal, label) {
+  const raw = String(rawVal || "").trim();
+  if (!raw) return "";
+  let u;
+  try {
+    u = new URL(raw);
+  } catch {
+    throw new Error(`Invalid URL in ${label}: ${raw}`);
+  }
+  if (u.protocol !== "https:" && u.protocol !== "http:") {
+    throw new Error(`Unsupported protocol in ${label}: ${u.protocol}`);
+  }
+  if (u.username || u.password) {
+    throw new Error(`Credentials are not allowed in ${label}`);
+  }
+  return u.toString().replace(/\/+$/, "");
 }
 
 function validateOptionalServiceUrl(raw, token, label) {

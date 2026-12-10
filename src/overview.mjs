@@ -6,7 +6,7 @@ import { localDayKey, localDayStartIso } from "./config.mjs";
  * Dashboard overview, bot UI enrichment, filtered-run funnel summary, undo & GMA count helpers.
  */
 
-export async function buildOverview({ db, cfg, broker, adapterRegistry, gma = null, listenPort = null }) {
+export async function buildOverview({ db, cfg, broker, adapterRegistry, gma = null, listenPort = null, extHubPort = null }) {
   const inboxPending = typeof broker.countInboxTickets === "function"
     ? broker.countInboxTickets()
     : broker.listInboxTickets().length;
@@ -35,17 +35,33 @@ export async function buildOverview({ db, cfg, broker, adapterRegistry, gma = nu
   const hasGlobalKill = Boolean(
     db.prepare(`SELECT COUNT(*) AS cnt FROM bots WHERE killed = 1 AND killed_by = 'global'`).get()?.cnt > 0,
   );
+  const topActiveRules = gma
+    ? gma
+        .list({ state: "active", limit: 5, offset: 0 })
+        .map((m) => ({ id: m.id, scope: m.scope, kind: m.kind, text: m.text }))
+    : [];
+  const effectiveExtPort = extHubPort ?? cfg.extHubPort ?? 0;
+  const externalBotsActive =
+    db.prepare(`SELECT COUNT(*) AS cnt FROM external_bots WHERE enabled = 1 AND revoked_at IS NULL`).get()?.cnt || 0;
 
   return {
     ok: true,
     quiet: inboxPending === 0,
     globalKilled: hasGlobalKill,
     node: { host: cfg.host, port: listenPort ?? cfg.port },
+    extHub: {
+      enabled: Boolean(effectiveExtPort > 0 || cfg.extHubPort > 0),
+      host: cfg.extHubHost || "127.0.0.1",
+      port: effectiveExtPort,
+      publicUrl: cfg.extHubPublicUrl || "",
+    },
+    topActiveRules,
     counts: {
       inboxPending,
       botsEnabled: bots.filter((b) => b.enabled && !b.killed).length,
       botsKilled: bots.filter((b) => b.killed).length,
       botsTotal: bots.length,
+      externalBotsActive,
       todayCliRuns: budgetSum?.cliRuns || 0,
       todayFilteredNoop: filteredNoopCount?.cnt || 0,
       todayCompleted: completedCount?.cnt || 0,
@@ -125,7 +141,7 @@ export function buildFilteredSummary(db) {
   const todayStart = localDayStartIso();
   const sevenDaysAgo = new Date(Date.now() - 7 * 86400 * 1000).toISOString();
   const todayRows = db
-    .prepare(`SELECT status, dry_run FROM runs WHERE started_at >= ?`)
+    .prepare(`SELECT status, dry_run FROM runs WHERE started_at >= ? AND source_external_bot_id IS NULL`)
     .all(todayStart);
   let todayFiltered = 0;
   let todayLlm = 0;
@@ -140,7 +156,7 @@ export function buildFilteredSummary(db) {
               SUM(CASE WHEN status = 'filtered_noop' THEN 1 ELSE 0 END) AS filtered_noop,
               SUM(CASE WHEN status != 'filtered_noop' AND dry_run = 0 THEN 1 ELSE 0 END) AS llm_runs,
               MAX(started_at) AS last_run_at
-       FROM runs WHERE started_at >= ? GROUP BY bot_id ORDER BY total_checks DESC`,
+       FROM runs WHERE started_at >= ? AND source_external_bot_id IS NULL GROUP BY bot_id ORDER BY total_checks DESC`,
     )
     .all(sevenDaysAgo);
 

@@ -64,7 +64,7 @@ export function createMemoryContextCapabilities() {
       defaultLevel: "L0",
       irreversible: false,
       externalEffect: false,
-      untrustedOutput: false,
+      untrustedOutput: true,
       schema: {
         type: "object",
         additionalProperties: false,
@@ -107,13 +107,22 @@ export function createMemoryContextCapabilities() {
 
         const digests = ctx.db
           .prepare(
-            `SELECT id, bot_id, digest_slot, title, summary_md, created_at
-             FROM digest_items ORDER BY created_at DESC LIMIT ?`,
+            `SELECT id, bot_id, digest_slot, title, summary_md, source_kind, created_at
+             FROM digest_items
+             WHERE COALESCE(source_kind, 'local') != 'ext_bot'
+             ORDER BY created_at DESC LIMIT ?`,
           )
           .all(limit);
 
+        const taintExcerpt = digests
+          .filter((d) => d.source_kind === "local_untrusted" || d.source_kind === "ext_bot")
+          .map((d) => `${d.title} ${d.summary_md}`)
+          .join("\n")
+          .slice(0, 16384);
+
         return {
           data: { scope: allBots ? "all" : "bot", runs, decisions, digests },
+          taintExcerpt,
           summary: `최근 맥락 조회 (${allBots ? "전체" : ctx.botId}): 실행 ${runs.length}건, 결정 ${decisions.length}건, 브리핑 ${digests.length}건`,
         };
       },

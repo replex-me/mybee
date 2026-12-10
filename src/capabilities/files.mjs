@@ -1,7 +1,33 @@
 import fs from "node:fs";
 import path from "node:path";
 
-const SENSITIVE_NAME_RE = /(^\.env(\.|$)|^\.git$|^\.secrets$|\.(key|pem|agekey|p12|pfx|sqlite|sqlite3|db)$)/i;
+const SENSITIVE_NAME_RE = /(^\.env(\.|$)|^\.git$|^\.secrets$|^connectors\.(json|ya?ml)$|\.(key|pem|agekey|p12|pfx|sqlite|sqlite3|db)$)/i;
+
+function getProtectedFileTargets(cfg) {
+  const targets = [];
+  if (cfg?.botsDir) targets.push(cfg.botsDir);
+  if (cfg?.connectorsFile) targets.push(cfg.connectorsFile);
+  if (cfg?.dbPath) {
+    targets.push(cfg.dbPath, `${cfg.dbPath}-wal`, `${cfg.dbPath}-shm`, `${cfg.dbPath}-journal`);
+  }
+  if (cfg?.vaultAgeFile) targets.push(cfg.vaultAgeFile);
+  if (cfg?.ageIdentityFile) targets.push(cfg.ageIdentityFile);
+  if (cfg?.dataDir) {
+    targets.push(path.join(cfg.dataDir, "connectors.json"), path.join(cfg.dataDir, "connectors.yaml"));
+    if (cfg.workspaceRoot && fs.existsSync(cfg.dataDir) && fs.existsSync(cfg.workspaceRoot)) {
+      try {
+        const dataReal = fs.realpathSync(cfg.dataDir);
+        const wsReal = fs.realpathSync(cfg.workspaceRoot);
+        if (dataReal.startsWith(wsReal + path.sep)) {
+          targets.push(dataReal);
+        }
+      } catch {
+        // ignore if realpath fails
+      }
+    }
+  }
+  return targets;
+}
 
 /**
  * Resolve a relative user path inside rootDir, walking every intermediate component to block
@@ -140,7 +166,7 @@ export function createFileCapabilities() {
       execute: async (input, ctx) => {
         const target = resolveConfinedPath(ctx.cfg.workspaceRoot, input?.dir || "", {
           mustExist: true,
-          excludedRoots: [ctx.cfg.botsDir],
+          excludedRoots: getProtectedFileTargets(ctx.cfg),
         });
         const entries = fs.readdirSync(target, { withFileTypes: true })
           .filter((d) => !d.isSymbolicLink() && !SENSITIVE_NAME_RE.test(d.name))
@@ -171,7 +197,7 @@ export function createFileCapabilities() {
       execute: async (input, ctx) => {
         const target = resolveConfinedPath(ctx.cfg.workspaceRoot, input.path, {
           mustExist: true,
-          excludedRoots: [ctx.cfg.botsDir],
+          excludedRoots: getProtectedFileTargets(ctx.cfg),
         });
         const { size, text } = readBoundedFileNoFollow(target, 32768);
         return {
@@ -197,7 +223,7 @@ export function createFileCapabilities() {
         },
       },
       execute: async (input, ctx) => {
-        const excl = [ctx.cfg.botsDir];
+        const excl = getProtectedFileTargets(ctx.cfg);
         const src = resolveConfinedPath(ctx.cfg.workspaceRoot, input.fromPath, { mustExist: true, excludedRoots: excl });
         const dst = resolveConfinedPath(ctx.cfg.workspaceRoot, input.toPath, { mustExist: false, excludedRoots: excl });
         if (src === dst) throw new Error("Source and destination paths must differ.");
@@ -215,7 +241,7 @@ export function createFileCapabilities() {
         };
       },
       undo: async (beforeState, _afterState, ctx) => {
-        const excl = [ctx.cfg.botsDir];
+        const excl = getProtectedFileTargets(ctx.cfg);
         const dst = resolveConfinedPath(ctx.cfg.workspaceRoot, beforeState.toPath, { mustExist: true, excludedRoots: excl });
         const src = resolveConfinedPath(ctx.cfg.workspaceRoot, beforeState.fromPath, { mustExist: false, excludedRoots: excl });
         if (fs.lstatSync(src, { throwIfNoEntry: false })) {
@@ -242,7 +268,7 @@ export function createFileCapabilities() {
         },
       },
       execute: async (input, ctx) => {
-        const excl = [ctx.cfg.botsDir];
+        const excl = getProtectedFileTargets(ctx.cfg);
         const target = resolveConfinedPath(ctx.cfg.workspaceRoot, input.path, { mustExist: false, excludedRoots: excl });
         const existed = Boolean(fs.lstatSync(target, { throwIfNoEntry: false }));
         const previousContent = existed ? readBoundedFileNoFollow(target, 65536).text : null;
@@ -258,7 +284,7 @@ export function createFileCapabilities() {
       undo: async (beforeState, _afterState, ctx) => {
         const target = resolveConfinedPath(ctx.cfg.workspaceRoot, beforeState.path, {
           mustExist: false,
-          excludedRoots: [ctx.cfg.botsDir],
+          excludedRoots: getProtectedFileTargets(ctx.cfg),
         });
         if (!beforeState.existed) {
           if (fs.lstatSync(target, { throwIfNoEntry: false })) fs.unlinkSync(target);
@@ -283,7 +309,7 @@ export function createFileCapabilities() {
       execute: async (input, ctx) => {
         const target = resolveConfinedPath(ctx.cfg.workspaceRoot, input.path, {
           mustExist: true,
-          excludedRoots: [ctx.cfg.botsDir],
+          excludedRoots: getProtectedFileTargets(ctx.cfg),
         });
         const st = fs.lstatSync(target);
         if (!st.isFile() || st.isSymbolicLink()) throw new Error("Only regular files can be deleted.");

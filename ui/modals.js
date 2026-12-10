@@ -4,7 +4,9 @@ import {
   api,
   closeModal,
   fmtIsoShort,
+  fmtRelTime,
   handleKillAll,
+  handleLogout,
   handleReviveAll,
   handleSubmitCommand,
   isImeEvent,
@@ -132,7 +134,8 @@ export function renderSettingsModal() {
     );
 
   let body;
-  if (state.settingsTab === "messengers") body = renderSettingsMessengersTab();
+  if (state.settingsTab === "hub") body = renderSettingsExternalHubTab();
+  else if (state.settingsTab === "messengers") body = renderSettingsMessengersTab();
   else if (state.settingsTab === "safety") body = renderSettingsSafetyTab();
   else body = renderSettingsConnectionsTab();
 
@@ -143,7 +146,8 @@ export function renderSettingsModal() {
       el("nav", { className: "modal-nav", "aria-label": "설정 메뉴" }, [
         el("div", { className: "modal-nav-title", textContent: "연결 · 안전" }),
         navTab("connections", "내 PC · AI 연결", "terminal"),
-        navTab("messengers", "메신저 연동", "wifi"),
+        navTab("hub", "외부 봇 허브", "spark"),
+        navTab("messengers", "메신저 · 푸시", "wifi"),
         navTab("safety", "권한 · 비상 정지", "shield"),
       ]),
       el("div", { className: "modal-body" }, [
@@ -151,11 +155,13 @@ export function renderSettingsModal() {
           el("span", {
             className: "bold",
             textContent:
-              state.settingsTab === "messengers"
-                ? "메신저 연동 (Hermes 인바운드)"
-                : state.settingsTab === "safety"
-                  ? "권한 임대 · 비상 정지 · 상시 보호"
-                  : "내 PC · CLI · 어댑터 · 메일/캘린더 드라이버",
+              state.settingsTab === "hub"
+                ? "외부 봇 허브 (/ext/mcp 분리 포트 · 빅테크/폐쇄형 앱 통합)"
+                : state.settingsTab === "messengers"
+                  ? "메신저 인바운드 (Hermes) · 모바일 푸시 (ntfy)"
+                  : state.settingsTab === "safety"
+                    ? "권한 임대 · 비상 정지 · 상시 보호"
+                    : "내 PC · CLI · 선언형 커넥터 · 메일/캘린더",
           }),
           el("button", { type: "button", className: "btn btn-sm", textContent: "닫기", onClick: closeModal }),
         ]),
@@ -226,6 +232,336 @@ function renderSettingsConnectionsTab() {
         tagText: d.available ? "준비 완료" : "미설치",
       }),
     ),
+    renderConnectorsStatusSection(),
+  ];
+}
+
+function renderConnectorsStatusSection() {
+  const conn = state.connectorsData;
+  if (!conn) return null;
+  const statuses = conn.statuses || [];
+  return el("div", { className: "col" }, [
+    el("div", { className: "between" }, [
+      el("span", { className: "section-label", textContent: `선언형 커넥터 (${conn.filePath || "connectors.json"})` }),
+      conn.pendingReapproval && conn.fileSha256
+        ? el("button", {
+            id: "approveConnectorsBtn",
+            type: "button",
+            className: "btn btn-sm btn-primary",
+            textContent: "변경된 커넥터 승인",
+            onClick: () => runSafe(async () => {
+              await api("/api/connectors/approve", {
+                method: "POST",
+                body: { expectedSha256: conn.fileSha256 },
+              });
+              showToast("선언형 커넥터 변경을 승인했습니다.");
+              await refreshAll(true);
+            }),
+          })
+        : null,
+    ]),
+    conn.error ? el("div", { className: "error-text", textContent: `커넥터 차단됨: ${conn.error}` }) : null,
+    el(
+      "div",
+      { className: "lib-card" },
+      statuses.length > 0
+        ? statuses.map((s) =>
+            el("div", { className: "lib-row" }, [
+              el("div", { className: "between" }, [
+                el("div", { className: "col-tight" }, [
+                  el("span", { className: "bold", textContent: `${s.id} (${s.type})` }),
+                  el("span", {
+                    className: "muted",
+                    textContent: s.error || (s.capabilityNames || []).join(", ") || "등록된 도구 없음",
+                  }),
+                ]),
+                el("span", {
+                  className: `tag ${s.error ? "tag-danger" : s.pendingReapproval ? "tag-warn" : s.active ? "tag-ok" : ""}`,
+                  textContent: s.error ? "차단됨" : s.pendingReapproval ? "재승인 대기" : s.active ? "활성" : "비활성",
+                }),
+              ]),
+            ]),
+          )
+        : [el("div", { className: "lib-row muted", textContent: "connectors.json 미설정 (docs/connectors.example.json 참고)" })],
+    ),
+  ]);
+}
+
+function renderSettingsExternalHubTab() {
+  const data = state.externalBotsData || { bots: [], extHub: {}, permittedCapabilities: [] };
+  const extHub = data.extHub || {};
+  const bots = data.bots || [];
+  const minted = state.lastMintedExtToken;
+  const endpointUrl = extHub.publicUrl
+    ? `${extHub.publicUrl}/ext/mcp`
+    : extHub.port > 0
+      ? `http://${extHub.host || "127.0.0.1"}:${extHub.port}/ext/mcp`
+      : "https://<your-tunnel-domain>/ext/mcp";
+  const mintedLive = minted ? bots.find((b) => b.id === minted.id) : null;
+  const gmaPool =
+    state.activeGmaRules?.length > 0
+      ? state.activeGmaRules
+      : (state.memories || []).filter((m) => m.state === "active");
+  const gmaTopText = gmaPool
+    .slice(0, 5)
+    .map((m) => `- (${m.scope}) ${m.text}`)
+    .join("\n");
+
+  return [
+    el("div", { className: "inline-edit-box" }, [
+      el("div", { className: "between" }, [
+        el("span", { className: "bold", textContent: "외부 봇 전용 허브 리스너 (/ext/mcp)" }),
+        el("span", {
+          className: `tag ${extHub.enabled ? "tag-ok" : "tag-warn"}`,
+          textContent: extHub.enabled ? `활성 (${extHub.host}:${extHub.port})` : "비활성 (MYBEE_EXT_HUB_PORT 설정 필요)",
+        }),
+      ]),
+      el("div", {
+        className: "muted",
+        textContent: "관리자 /mcp 포트와 완전히 분리된 포트에서 동작하며, 외부 봇은 제안(L2)·브리핑·후보 기억만 기록할 수 있습니다.",
+      }),
+      el("div", { className: "kv-row" }, [
+        el("div", { className: "kv-key", textContent: "MCP 엔드포인트" }),
+        el("div", { className: "kv-val", textContent: endpointUrl }),
+      ]),
+    ]),
+
+    minted
+      ? el("div", { id: "extTokenMintedBox", className: "funnel-wrap" }, [
+          el("div", { className: "between" }, [
+            el("span", { className: "bold", textContent: `발급 완료 (1회만 표시됨): ${minted.name}` }),
+            el("span", {
+              className: `tag ${mintedLive?.connectedOnce ? "tag-ok" : "tag-warn"}`,
+              textContent: mintedLive?.connectedOnce
+                ? `연결 확인됨 (${fmtRelTime(mintedLive.lastSeenAt)})`
+                : "연결 대기 중 (외부 봇 호출 시 자동 점등)",
+            }),
+          ]),
+          el("div", { className: "between" }, [
+            el("code", { id: "mintedExtTokenValue", className: "mono-inline", textContent: minted.rawToken }),
+            el("button", {
+              id: "copyMintedExtTokenBtn",
+              type: "button",
+              className: "btn btn-sm btn-primary",
+              textContent: "토큰 복사",
+              onClick: async () => {
+                try {
+                  await navigator.clipboard.writeText(minted.rawToken);
+                  showToast("외부 봇 전용 Bearer 토큰을 복사했습니다.");
+                } catch {
+                  showToast("클립보드 복사를 사용할 수 없습니다.");
+                }
+              },
+            }),
+          ]),
+          el("div", { className: "muted", textContent: "① Claude 커넥터 / Claude CLI 연결:" }),
+          el("pre", {
+            className: "mono-pre",
+            textContent: `claude mcp add mybee-hub --transport http ${endpointUrl} -H "Authorization: Bearer ${minted.rawToken}"`,
+          }),
+        ])
+      : null,
+
+    el("div", { className: "step-trace-row between" }, [
+      el("div", { className: "col-tight" }, [
+        el("span", { className: "bold", textContent: "Meta Muse · Pickle 등 폐쇄형 앱용 맥락 팩" }),
+        el("span", { className: "muted", textContent: "상위 활성 GMA 판단 기준을 1탭으로 복사해 폐쇄형 AI 앱에 붙여넣을 수 있습니다." }),
+      ]),
+      el("button", {
+        id: "copyGmaContextPackBtn",
+        type: "button",
+        className: "btn btn-sm",
+        textContent: "GMA 맥락 팩 복사",
+        onClick: async () => {
+          const pack = `[내 MyBee 판단 기준]\n${gmaTopText || "- (등록된 기준 없음)"}\n\n중요 발송/실행이 필요하면 직접 실행하지 말고 결론·초안만 정리해 주세요.`;
+          try {
+            await navigator.clipboard.writeText(pack);
+            showToast("폐쇄형 앱용 GMA 맥락 팩을 복사했습니다.");
+          } catch {
+            showToast("클립보드 복사를 사용할 수 없습니다.");
+          }
+        },
+      }),
+    ]),
+
+    el("form", {
+      id: "newExtBotForm",
+      className: "prompt-card",
+      onSubmit: (e) => {
+        e.preventDefault();
+        const d = state.newExtBotDraft;
+        const cleanId = String(d.id || "").trim().toLowerCase();
+        const cleanName = String(d.name || "").trim() || cleanId;
+        const scopes = String(d.allowedScopes || "")
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean);
+        runSafe(async () => {
+          const res = await api("/api/external-bots", {
+            method: "POST",
+            body: {
+              id: cleanId,
+              name: cleanName,
+              label: String(d.label || "").trim(),
+              allowedScopes: scopes,
+              includeGlobal: Boolean(d.includeGlobal),
+              dailyProposalCap: Number(d.dailyProposalCap || 10),
+            },
+          });
+          state.lastMintedExtToken = {
+            id: res.bot.id,
+            name: res.bot.name,
+            label: res.bot.label,
+            rawToken: res.rawToken,
+          };
+          state.newExtBotDraft = { id: "", name: "", label: "Claude Duet", allowedScopes: "", includeGlobal: false, dailyProposalCap: 10 };
+          showToast(`외부 봇 '${res.bot.name}' 토큰을 발급했습니다.`);
+          await refreshAll(true);
+        });
+      },
+    }, [
+      el("div", { className: "section-label", textContent: "+ 새 외부 봇 연결 등록" }),
+      el("div", { className: "conflict-grid" }, [
+        el("input", {
+          id: "extBotIdInput",
+          type: "text",
+          className: "input",
+          "aria-label": "외부 봇 ID",
+          required: true,
+          placeholder: "봇 ID (예: claude-duet)",
+          value: state.newExtBotDraft.id,
+          onKeydown: (e) => {
+            if (isImeEvent(e) && e.key === "Enter") e.preventDefault();
+          },
+          onInput: (e) => {
+            state.newExtBotDraft.id = e.target.value;
+          },
+        }),
+        el("input", {
+          id: "extBotNameInput",
+          type: "text",
+          className: "input",
+          "aria-label": "외부 봇 표시 이름",
+          required: true,
+          placeholder: "표시 이름 (예: Claude Duet)",
+          value: state.newExtBotDraft.name,
+          onKeydown: (e) => {
+            if (isImeEvent(e) && e.key === "Enter") e.preventDefault();
+          },
+          onInput: (e) => {
+            state.newExtBotDraft.name = e.target.value;
+          },
+        }),
+      ]),
+      el("div", { className: "conflict-grid" }, [
+        el("input", {
+          id: "extBotScopesInput",
+          type: "text",
+          className: "input",
+          "aria-label": "허용 기억 범위",
+          placeholder: "허용 기억 범위 (예: ext:claude-duet, bot:mail-triage)",
+          value: state.newExtBotDraft.allowedScopes,
+          onKeydown: (e) => {
+            if (isImeEvent(e) && e.key === "Enter") e.preventDefault();
+          },
+          onInput: (e) => {
+            state.newExtBotDraft.allowedScopes = e.target.value;
+          },
+        }),
+        el("input", {
+          id: "extBotCapInput",
+          type: "number",
+          min: 1,
+          max: 100,
+          className: "input",
+          "aria-label": "일일 제안 한도",
+          placeholder: "일일 제안 한도 (기본 10)",
+          value: String(state.newExtBotDraft.dailyProposalCap),
+          onInput: (e) => {
+            state.newExtBotDraft.dailyProposalCap = Number(e.target.value || 10);
+          },
+        }),
+      ]),
+      el("div", { className: "between" }, [
+        el("label", { className: "checkbox-inline" }, [
+          el("input", {
+            type: "checkbox",
+            checked: Boolean(state.newExtBotDraft.includeGlobal),
+            onChange: (e) => {
+              state.newExtBotDraft.includeGlobal = e.target.checked;
+            },
+          }),
+          el("span", { textContent: "전역(global) GMA 규칙 공유 허용" }),
+        ]),
+        el("button", { id: "createExtBotBtn", type: "submit", className: "btn btn-sm btn-primary", textContent: "토큰 발급" }),
+      ]),
+    ]),
+
+    el("div", { className: "section-label", textContent: `등록된 외부 봇 (${bots.length}개)` }),
+    el(
+      "div",
+      { className: "lib-card" },
+      bots.length > 0
+        ? bots.map((b) =>
+            el("div", { className: "lib-row" }, [
+              el("div", { className: "between" }, [
+                el("div", { className: "col-tight flex-1" }, [
+                  el("div", { className: "row" }, [
+                    el("span", { className: "bold", textContent: b.name }),
+                    b.label ? el("span", { className: "tag", textContent: b.label }) : null,
+                    el("span", {
+                      className: `tag ${b.revokedAt ? "tag-danger" : !b.enabled ? "" : b.connectedOnce ? "tag-ok" : "tag-warn"}`,
+                      textContent: b.revokedAt ? "폐기됨" : !b.enabled ? "일시중지" : b.connectedOnce ? `연결됨 · ${fmtRelTime(b.lastSeenAt)}` : "연결 대기",
+                    }),
+                  ]),
+                  el("span", {
+                    className: "muted",
+                    textContent: `ID: ${b.id} · 토큰: ${b.tokenPrefix} · 오늘 제안 ${b.todayProposals}/${b.dailyProposalCap} · 범위: ${(b.allowedScopes || []).join(", ")}`,
+                  }),
+                ]),
+                !b.revokedAt
+                  ? el("div", { className: "row" }, [
+                      el("button", {
+                        type: "button",
+                        className: "btn btn-sm",
+                        textContent: b.enabled ? "중지" : "재개",
+                        onClick: () => runSafe(async () => {
+                          await api(`/api/external-bots/${encodeURIComponent(b.id)}`, {
+                            method: "PATCH",
+                            body: { enabled: !b.enabled },
+                          });
+                          showToast(b.enabled ? "외부 봇을 일시 중지했습니다." : "외부 봇을 재개했습니다.");
+                          await refreshAll(true);
+                        }),
+                      }),
+                      el("button", {
+                        type: "button",
+                        className: "btn btn-sm",
+                        textContent: "재발급",
+                        onClick: () => runSafe(async () => {
+                          const res = await api(`/api/external-bots/${encodeURIComponent(b.id)}/rotate`, { method: "POST", body: {} });
+                          state.lastMintedExtToken = { id: res.bot.id, name: res.bot.name, label: res.bot.label, rawToken: res.rawToken };
+                          showToast("새 토큰을 발급했습니다.");
+                          await refreshAll(true);
+                        }),
+                      }),
+                      el("button", {
+                        type: "button",
+                        className: "btn btn-sm btn-danger",
+                        textContent: "폐기",
+                        onClick: () => runSafe(async () => {
+                          await api(`/api/external-bots/${encodeURIComponent(b.id)}/revoke`, { method: "POST", body: {} });
+                          showToast("외부 봇 토큰을 즉시 폐기했습니다.");
+                          await refreshAll(true);
+                        }),
+                      }),
+                    ])
+                  : null,
+              ]),
+            ]),
+          )
+        : [el("div", { className: "lib-row muted", textContent: "아직 등록된 외부 봇이 없습니다." })],
+    ),
   ];
 }
 
@@ -245,7 +581,23 @@ function renderSettingsMessengersTab() {
 
     el("div", { className: "kv-list" }, [
       el("div", { className: "kv-row" }, [el("div", { className: "kv-key", textContent: "수신 URL" }), el("div", { className: "kv-val", textContent: gw.inboundUrl })]),
-      el("div", { className: "kv-row" }, [el("div", { className: "kv-key", textContent: "ntfy 모바일 푸시" }), el("div", { className: "kv-val", textContent: gw.ntfyConfigured ? "연결됨 (L2 결재 즉시 푸시)" : "미설정 (선택: MYBEE_NTFY_URL)" })]),
+      el("div", { className: "kv-row" }, [
+        el("div", { className: "kv-key", textContent: "ntfy 모바일 푸시" }),
+        el("div", { className: "between flex-1" }, [
+          el("span", { className: "kv-val", textContent: gw.ntfyConfigured ? "연결됨 (L2 결재 시 앱 딥링크 푸시)" : "미설정 (선택: MYBEE_NTFY_URL)" }),
+          gw.ntfyConfigured
+            ? el("button", {
+                type: "button",
+                className: "btn btn-sm",
+                textContent: "테스트 알림 보내기",
+                onClick: () => runSafe(async () => {
+                  await api("/api/notify/test", { method: "POST", body: {} });
+                  showToast("테스트 푸시 알림을 발송했습니다.");
+                }),
+              })
+            : null,
+        ]),
+      ]),
     ]),
 
     el("div", { className: "between" }, [
@@ -367,6 +719,22 @@ function renderSettingsSafetyTab() {
               },
             })
         : el("button", { type: "button", className: "btn btn-sm btn-danger", textContent: "지금 비상 정지", onClick: handleKillAll }),
+    ]),
+
+    el("div", { className: "between step-trace-row" }, [
+      el("div", { className: "col-tight" }, [
+        el("span", { className: "bold", textContent: "현재 브라우저 세션 종료" }),
+        el("span", { className: "muted", textContent: "로그인 유지 쿠키와 세션 토큰을 모두 만료합니다." }),
+      ]),
+      el("button", {
+        type: "button",
+        className: "btn btn-sm",
+        textContent: "로그아웃",
+        onClick: () => {
+          closeModal();
+          handleLogout();
+        },
+      }),
     ]),
 
     el("div", { className: "section-label", textContent: `상시 안전 보호 자가점검 (실시간 Doctor ${docChecks.length}개 항목)` }),
@@ -574,17 +942,28 @@ export function renderLoginScreen() {
           const directAuth = makeDirectAuthHeader(state.loginUser, pass);
           const loginResp = await fetch("/api/auth/login", {
             method: "POST",
+            credentials: "same-origin",
             headers: { Authorization: directAuth, "Content-Type": "application/json" },
-            body: "{}",
+            body: JSON.stringify({ remember: Boolean(state.rememberLogin) }),
           });
           if (!loginResp.ok) throw new Error("아이디 또는 비밀번호/토큰이 올바르지 않습니다.");
           const { sessionToken } = await loginResp.json();
-          try {
-            sessionStorage.setItem(KEYS.SESSION, sessionToken);
-          } catch {
-            // ignore
+          if (sessionToken) {
+            try {
+              sessionStorage.setItem(KEYS.SESSION, sessionToken);
+            } catch {
+              // ignore
+            }
+            state.authHeader = `Bearer ${sessionToken}`;
+          } else {
+            try {
+              sessionStorage.removeItem(KEYS.SESSION);
+              sessionStorage.removeItem("ak_session");
+            } catch {
+              // ignore
+            }
+            state.authHeader = "";
           }
-          state.authHeader = `Bearer ${sessionToken}`;
           state.authRequired = false;
           await refreshAll(true);
           startSseHook();
@@ -603,6 +982,9 @@ export function renderLoginScreen() {
           className: "input",
           value: state.loginUser,
           autocomplete: "username",
+          onKeydown: (e) => {
+            if (isImeEvent(e) && e.key === "Enter") e.preventDefault();
+          },
           onInput: (e) => {
             state.loginUser = e.target.value;
           },
@@ -619,6 +1001,17 @@ export function renderLoginScreen() {
             pass = e.target.value;
           },
         }),
+      ]),
+      el("label", { className: "checkbox-inline" }, [
+        el("input", {
+          id: "loginRememberCheckbox",
+          type: "checkbox",
+          checked: Boolean(state.rememberLogin),
+          onChange: (e) => {
+            state.rememberLogin = e.target.checked;
+          },
+        }),
+        el("span", { textContent: "이 기기 로그인 유지 (14일 HttpOnly 쿠키)" }),
       ]),
       errNode,
       el("button", { type: "submit", className: "btn btn-primary", textContent: "접속하기" }),

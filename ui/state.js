@@ -50,11 +50,20 @@ export const appEl = document.getElementById("app");
 export const srStatusEl = document.getElementById("srStatus");
 export const toastHostEl = document.getElementById("toastHost");
 
+const initialDeepLinkTicketId = (() => {
+  try {
+    return new URLSearchParams(window.location.search).get("ticket") || null;
+  } catch {
+    return null;
+  }
+})();
+
 export const state = {
   view: "home", // home | workspace | routines | memory
   authHeader: storedSession ? `Bearer ${storedSession}` : "",
   authRequired: false,
   loginUser: "admin",
+  rememberLogin: true,
   bootError: null,
   theme: storedTheme === "dark" ? "dark" : "light",
   sidebarRail: storedRail === "1",
@@ -64,10 +73,12 @@ export const state = {
   overview: null,
   inbox: [],
   inboxTotal: 0,
-  digest: { digests: [], activity: [], runs: [], filteredSummary: { today: {}, byBot: [] }, undoStats: { available: 0, reverted: 0 } },
+  digest: { digests: [], todayDigests: [], activity: [], runs: [], filteredSummary: { today: {}, byBot: [] }, undoStats: { available: 0, reverted: 0 } },
   botsData: { bots: [], capabilities: [], policyRules: [] },
   doctor: null,
   gatewayStatus: null,
+  externalBotsData: { bots: [], extHub: { enabled: false, host: "127.0.0.1", port: 0, publicUrl: "", allowedHosts: [] }, permittedCapabilities: [] },
+  connectorsData: null,
 
   memories: [],
   memoryTotal: 0,
@@ -75,6 +86,7 @@ export const state = {
   memoryFilter: { query: "", scope: "", state: "active", mode: "list", offset: 0, limit: 50 },
   memoryConflicts: [],
   memoryCounts: { total: 0, active: 0, candidate: 0, conflict: 0 },
+  activeGmaRules: [],
   memoryRemoteStatus: "disabled",
   lastAutoLearned: null,
   editingMemoryId: null,
@@ -85,15 +97,24 @@ export const state = {
 
   selectedTicketId: null,
   selectedRunId: null,
+  deepLinkTicketId: initialDeepLinkTicketId,
+  deepLinkTicket: null,
+  deepLinkError: null,
   runCache: new Map(), // runId -> { run, tickets }
   foldOpen: new Map(), // foldKey -> boolean
 
   homePrompt: "",
+  homePromptDigestId: null,
   homeBotId: "",
   homeDryRun: false,
+  briefingExpanded: false,
+  includeGmaInHandoffCopy: true,
   submittingCommand: false,
   lastDryRunResult: null,
   followUpText: "",
+
+  newExtBotDraft: { id: "", name: "", label: "Claude Duet", allowedScopes: "", includeGlobal: false, dailyProposalCap: 10 },
+  lastMintedExtToken: null,
 
   editedDrafts: new Map(), // ticketId -> payload
   mailTabs: new Map(), // ticketId -> 'safety' | 'edit'
@@ -105,7 +126,7 @@ export const state = {
 
   killReleaseConfirm: false,
   activeModal: null, // null | 'briefing' | 'settings' | 'cmdk' | 'dryrun' | 'undo-learned'
-  settingsTab: "connections", // connections | messengers | safety
+  settingsTab: "connections", // connections | hub | messengers | safety
   cmdkQuery: "",
   cmdkActiveIdx: 0,
   lastFocusedEl: null,
@@ -229,6 +250,18 @@ export function validateSafeExternalUrl(raw) {
   return null;
 }
 
+export function validateSafeHttpsUrl(raw) {
+  try {
+    const u = new URL(String(raw || "").trim());
+    if (u.protocol === "https:" && !u.username && !u.password) {
+      return u.toString();
+    }
+  } catch {
+    // ignore malformed URL
+  }
+  return null;
+}
+
 export function clearSessionAuth() {
   stopSseHook();
   try {
@@ -239,15 +272,46 @@ export function clearSessionAuth() {
   }
   state.authHeader = "";
   state.authRequired = true;
+  state.lastMintedExtToken = null;
+  state.inbox = [];
+  state.memories = [];
+  state.activeGmaRules = [];
+  state.runCache.clear();
+  state.deepLinkTicket = null;
+  state.externalBotsData = {
+    bots: [],
+    extHub: { enabled: false, host: "127.0.0.1", port: 0, publicUrl: "", allowedHosts: [] },
+    permittedCapabilities: [],
+  };
+  state.connectorsData = null;
+  state.homePromptDigestId = null;
+}
+
+export async function handleLogout() {
+  try {
+    await fetch("/api/auth/logout", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: {
+        ...(state.authHeader ? { Authorization: state.authHeader } : {}),
+        "Content-Type": "application/json",
+      },
+      body: "{}",
+    });
+  } catch {
+    // ignore logout transport error
+  }
+  clearSessionAuth();
+  triggerRender();
 }
 
 export async function api(url, opts = {}) {
   const headers = { ...(opts.headers || {}) };
   if (state.authHeader) headers.Authorization = state.authHeader;
-  let fetchOpts = { ...opts, headers };
+  let fetchOpts = { credentials: "same-origin", ...opts, headers };
   if (opts.body !== undefined && typeof opts.body !== "string") {
     headers["Content-Type"] = "application/json";
-    fetchOpts = { ...opts, headers, body: JSON.stringify(opts.body) };
+    fetchOpts = { credentials: "same-origin", ...opts, headers, body: JSON.stringify(opts.body) };
   }
   const resp = await fetch(url, fetchOpts);
   if (resp.status === 401) {
@@ -335,6 +399,49 @@ export async function fetchRunDetail(runId, forceRender = false) {
   }
 }
 
+export async function openTicketByDeepLink(ticketId) {
+  if (!ticketId) return;
+  state.view = "workspace";
+  state.selectedTicketId = ticketId;
+  state.mobSidebarOpen = false;
+  state.mobWsTab = "canvas";
+  try {
+    const res = await api(`/api/tickets/${encodeURIComponent(ticketId)}`);
+    state.deepLinkTicket = res.ticket || null;
+    state.deepLinkError = null;
+    state.selectedRunId = res.ticket?.runId || null;
+    triggerRender();
+    if (res.ticket?.runId) {
+      await fetchRunDetail(res.ticket.runId, true);
+    }
+  } catch (err) {
+    if (state.authRequired) {
+      state.deepLinkTicketId = ticketId;
+      state.deepLinkError = null;
+      return;
+    }
+    state.deepLinkTicket = null;
+    state.deepLinkError = err?.message || "요청하신 결재 티켓을 찾을 수 없습니다.";
+    state.selectedRunId = null;
+    triggerRender();
+  }
+}
+
+export function goHome() {
+  state.view = "home";
+  state.mobSidebarOpen = false;
+  state.deepLinkTicket = null;
+  state.deepLinkError = null;
+  try {
+    if (window.location.search.includes("ticket=")) {
+      window.history.replaceState(null, "", "/");
+    }
+  } catch {
+    // ignore history error
+  }
+  triggerRender();
+}
+
 export async function refreshAll(forceRender = false) {
   const seq = ++state.refreshSeq;
   const memCountNeeded = Math.min(200, Math.max(state.memoryFilter.limit, state.memories.length, state.memoryFilter.offset + state.memoryFilter.limit));
@@ -350,6 +457,9 @@ export async function refreshAll(forceRender = false) {
   state.bootError = null;
   state.authRequired = false;
   state.overview = ov;
+  if (Array.isArray(ov?.topActiveRules)) {
+    state.activeGmaRules = ov.topActiveRules;
+  }
   state.inbox = inboxRes.items || [];
   state.inboxTotal = Number(inboxRes.total ?? state.inbox.length);
   state.digest = digestRes;
@@ -376,10 +486,30 @@ export async function refreshAll(forceRender = false) {
 
   if (state.selectedTicketId && !state.inbox.some((t) => t.id === state.selectedTicketId)) {
     const cached = state.selectedRunId ? state.runCache.get(state.selectedRunId) : null;
-    if (!cached) state.selectedTicketId = state.inbox[0]?.id || null;
+    const isDeepLinked =
+      (state.deepLinkTicket && state.deepLinkTicket.id === state.selectedTicketId) || Boolean(state.deepLinkError);
+    if (!cached && !isDeepLinked && !state.deepLinkTicketId) {
+      state.selectedTicketId = state.inbox[0]?.id || null;
+    }
+  }
+
+  if (state.deepLinkTicketId) {
+    const targetId = state.deepLinkTicketId;
+    state.deepLinkTicketId = null;
+    await openTicketByDeepLink(targetId);
+    return;
   }
 
   const extras = [];
+  if (state.view === "workspace" && state.deepLinkTicket && state.deepLinkTicket.id === state.selectedTicketId) {
+    extras.push(
+      api(`/api/tickets/${encodeURIComponent(state.selectedTicketId)}`)
+        .then((res) => {
+          if (res?.ticket) state.deepLinkTicket = res.ticket;
+        })
+        .catch(() => {}),
+    );
+  }
   if (state.view === "workspace" && state.selectedRunId) {
     extras.push(fetchRunDetail(state.selectedRunId, false));
   }
@@ -398,9 +528,16 @@ export async function refreshAll(forceRender = false) {
 
 export async function loadSettingsExtras(forceRender = true) {
   await runSafe(async () => {
-    const [docRes, gwRes] = await Promise.all([api("/api/doctor"), api("/api/gateway/status")]);
+    const [docRes, gwRes, extRes, connRes] = await Promise.all([
+      api("/api/doctor"),
+      api("/api/gateway/status"),
+      api("/api/external-bots"),
+      api("/api/connectors"),
+    ]);
     state.doctor = docRes;
     state.gatewayStatus = gwRes;
+    state.externalBotsData = extRes;
+    state.connectorsData = connRes;
     if (forceRender && !isUserEditingInApp()) triggerRender();
   }, "진단 조회 실패");
 }
@@ -507,6 +644,8 @@ export async function openWorkspaceForTicket(ticket) {
   state.view = "workspace";
   state.selectedTicketId = ticket.id;
   state.selectedRunId = ticket.runId;
+  state.deepLinkTicket = null;
+  state.deepLinkError = null;
   state.mobSidebarOpen = false;
   state.mobWsTab = "canvas";
   triggerRender();
@@ -517,6 +656,8 @@ export async function openWorkspaceForRun(runId) {
   if (!runId) return;
   state.view = "workspace";
   state.selectedRunId = runId;
+  state.deepLinkTicket = null;
+  state.deepLinkError = null;
   const matchInbox = state.inbox.find((t) => t.runId === runId);
   state.selectedTicketId = matchInbox ? matchInbox.id : null;
   state.mobSidebarOpen = false;
@@ -568,7 +709,7 @@ export async function handleApproveTicket(ticket, delayMs = 5000) {
   await runSafe(async () => {
     const draft = getDraftForTicket(ticket);
     const modified = isDraftModified(ticket);
-    const dynamicPromote = computeSuggestedPromotion(ticket, draft);
+    const dynamicPromote = ticket.allowPromotion === false ? null : computeSuggestedPromotion(ticket, draft);
     const wantPromote = Boolean(state.promoteChecked.get(ticket.id) && dynamicPromote);
     const note = String(state.approveNoteMap.get(ticket.id) || "").trim();
     const res = await api(`/api/tickets/${encodeURIComponent(ticket.id)}/approve`, {
@@ -637,12 +778,13 @@ export async function handleReviveAll() {
   }, "정지 해제 오류");
 }
 
-export async function handleSubmitCommand({ instruction, botId, dryRun }) {
+export async function handleSubmitCommand({ instruction, botId, dryRun, sourceDigestId = null }) {
   const clean = String(instruction || "").trim();
   if (!clean) {
     showToast("요청 내용을 입력해 주세요.");
     return;
   }
+  const effectiveDigestId = sourceDigestId || state.homePromptDigestId || undefined;
   state.submittingCommand = true;
   triggerRender();
   try {
@@ -652,9 +794,11 @@ export async function handleSubmitCommand({ instruction, botId, dryRun }) {
         instruction: clean,
         botId: botId || state.homeBotId || undefined,
         dryRun: Boolean(dryRun),
+        ...(effectiveDigestId ? { sourceDigestId: effectiveDigestId } : {}),
       },
     });
     state.homePrompt = "";
+    state.homePromptDigestId = null;
     state.followUpText = "";
     if (dryRun && res.run?.previewActions) {
       state.lastDryRunResult = { botId: res.run.botId, run: res.run };

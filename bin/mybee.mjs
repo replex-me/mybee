@@ -126,6 +126,10 @@ async function main() {
       MYBEE_HOST: "127.0.0.1",
       MYBEE_PORT: "0",
       MYBEE_REQUIRE_AUTH: "0",
+      MYBEE_PUBLIC_URL: "",
+      AGENT_KERNEL_PUBLIC_URL: "",
+      MYBEE_EXT_HUB_PORT: "0",
+      AGENT_KERNEL_EXT_HUB_PORT: "0",
     });
     ensureDataDirs(cfg);
     const app = createKernelApp(cfg, { routes: "broker-only" });

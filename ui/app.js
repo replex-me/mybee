@@ -13,6 +13,7 @@ import {
   clearSessionAuth,
   closeModal,
   fmtRelTime,
+  goHome,
   handleCancelCountdown,
   handleKillAll,
   handleReviveAll,
@@ -100,7 +101,7 @@ async function startSse() {
 
   try {
     const headers = state.authHeader ? { Authorization: state.authHeader } : {};
-    const resp = await fetch("/events", { headers, signal: abort.signal });
+    const resp = await fetch("/events", { headers, credentials: "same-origin", signal: abort.signal });
     if (resp.status === 401) {
       hasConnectedSseOnce = false;
       clearSessionAuth();
@@ -308,7 +309,7 @@ function renderSidebar() {
   const inboxTotal = Math.max(state.inboxTotal || 0, state.inbox.length);
   const activeMemCount = state.memoryCounts?.active ?? 0;
   const conflictCount = state.memoryCounts?.conflict ?? 0;
-  const rail = state.sidebarRail;
+  const rail = state.sidebarRail && !state.mobSidebarOpen;
 
   const navBtn = (id, label, ic, count = 0, warnCount = 0) =>
     el(
@@ -316,8 +317,11 @@ function renderSidebar() {
       {
         type: "button",
         className: `sb-item ${state.view === id ? "is-active" : ""}`,
+        "aria-label": label,
+        "aria-current": state.view === id ? "page" : undefined,
         title: rail ? label : "",
         onClick: () => {
+          if (id === "home") return goHome();
           state.view = id;
           state.mobSidebarOpen = false;
           render();
@@ -351,6 +355,7 @@ function renderSidebar() {
               {
                 type: "button",
                 className: `sb-item ${state.view === "workspace" && state.selectedTicketId === t.id ? "is-active" : ""}`,
+                "aria-label": `결재 대기: ${t.title || t.summary}`,
                 title: t.title,
                 onClick: () => {
                   state.mobSidebarOpen = false;
@@ -376,11 +381,7 @@ function renderSidebar() {
                 type: "button",
                 className: "sb-more-note",
                 textContent: `+${extraPending}건 더 대기 중`,
-                onClick: () => {
-                  state.view = "home";
-                  state.mobSidebarOpen = false;
-                  render();
-                },
+                onClick: () => goHome(),
               })
             : null,
         ]
@@ -390,6 +391,7 @@ function renderSidebar() {
             {
               type: "button",
               className: `sb-item ${state.view === "workspace" && state.selectedRunId === r.id ? "is-active" : ""}`,
+              "aria-label": `최근 실행: ${r.summary || r.botId}`,
               title: r.summary || r.botId,
               onClick: () => {
                 state.mobSidebarOpen = false;
@@ -416,11 +418,7 @@ function renderSidebar() {
           type: "button",
           className: "sb-brand-btn",
           title: "MyBee 홈으로 이동",
-          onClick: () => {
-            state.view = "home";
-            state.mobSidebarOpen = false;
-            render();
-          },
+          onClick: goHome,
         },
         [
           el("span", { className: "brand-square", textContent: "M" }),
@@ -453,11 +451,10 @@ function renderSidebar() {
       {
         type: "button",
         className: "sb-new-btn",
+        "aria-label": "새 작업 시키기",
         title: "새 작업 시키기",
         onClick: () => {
-          state.view = "home";
-          state.mobSidebarOpen = false;
-          render();
+          goHome();
           setTimeout(() => document.getElementById("homePromptInput")?.focus(), 10);
         },
       },
@@ -480,6 +477,7 @@ function renderSidebar() {
           id: "sbCmdkBtn",
           type: "button",
           className: "sb-item",
+          "aria-label": "빠른 이동",
           title: "⌘K 빠른 이동",
           onClick: () => {
             state.mobSidebarOpen = false;
@@ -494,6 +492,7 @@ function renderSidebar() {
           id: "sbBriefingBtn",
           type: "button",
           className: "sb-item",
+          "aria-label": "정시 브리핑 및 0원 필터 보고",
           title: "브리핑 · ₩0 필터 보고",
           onClick: () => {
             state.mobSidebarOpen = false;
@@ -508,6 +507,7 @@ function renderSidebar() {
           id: "sbSettingsBtn",
           type: "button",
           className: "sb-item",
+          "aria-label": "연결 및 안전 설정",
           title: "연결 및 안전 설정",
           onClick: () => openSettingsModal("connections"),
         },
@@ -519,6 +519,7 @@ function renderSidebar() {
           id: "sbKillBtn",
           type: "button",
           className: `sb-item ${globalKilled ? "is-kill-on" : "is-kill-ready"}`,
+          "aria-label": globalKilled ? "전역 비상 정지 해제" : "전역 비상 정지",
           title: globalKilled ? "전역 비상 정지 활성 상태" : "지금 전역 비상 정지",
           onClick: () => {
             state.mobSidebarOpen = false;
@@ -538,6 +539,7 @@ function renderSidebar() {
         {
           type: "button",
           className: "sb-item",
+          "aria-label": state.theme === "dark" ? "라이트 모드 전환" : "다크 모드 전환",
           title: state.theme === "dark" ? "라이트 모드 전환" : "다크 모드 전환",
           onClick: toggleTheme,
         },
@@ -548,9 +550,11 @@ function renderSidebar() {
           ]),
         ],
       ),
-      el("div", { className: "sb-node-note" }, [
+      el("div", { className: "sb-node-note", title: state.sseOnline ? "실시간 동기화 중" : "실시간 재연결 대기" }, [
         el("span", { id: "sseDot", className: `dot ${state.sseOnline ? "dot-ok" : "dot-warn"}` }),
-        rail ? null : el("span", { id: "sseLabel", textContent: state.sseOnline ? "실시간 동기화 중" : "실시간 재연결 대기" }),
+        rail
+          ? el("span", { className: "sr-only", textContent: state.sseOnline ? "실시간 동기화 중" : "실시간 재연결 대기" })
+          : el("span", { id: "sseLabel", textContent: state.sseOnline ? "실시간 동기화 중" : "실시간 재연결 대기" }),
       ]),
     ]),
   ]);
@@ -569,6 +573,11 @@ function renderMobileTopbar() {
         onClick: () => {
           state.mobSidebarOpen = !state.mobSidebarOpen;
           render();
+          if (state.mobSidebarOpen) {
+            appEl.querySelector(".sidebar.is-mob-open button:not(:disabled)")?.focus();
+          } else {
+            document.getElementById("mobMenuBtn")?.focus();
+          }
         },
       },
       [icon(state.mobSidebarOpen ? "close" : "menu", 16)],
@@ -577,11 +586,7 @@ function renderMobileTopbar() {
       type: "button",
       className: "sb-brand-btn",
       textContent: "MyBee",
-      onClick: () => {
-        state.view = "home";
-        state.mobSidebarOpen = false;
-        render();
-      },
+      onClick: goHome,
     }),
     el("div", { className: "row" }, [
       el("button", {
@@ -663,6 +668,7 @@ export function render() {
         onClick: () => {
           state.mobSidebarOpen = false;
           render();
+          document.getElementById("mobMenuBtn")?.focus();
         },
       })
     : null;
@@ -757,6 +763,7 @@ window.addEventListener("keydown", (e) => {
       e.preventDefault();
       state.mobSidebarOpen = false;
       render();
+      document.getElementById("mobMenuBtn")?.focus();
       return;
     }
     const cd =
@@ -773,6 +780,9 @@ window.addEventListener("keydown", (e) => {
 state.countdownTicker = setInterval(tickCountdowns, 200);
 
 async function boot() {
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("/sw.js").catch(() => {});
+  }
   try {
     await refreshAll(true);
     startSse();

@@ -345,6 +345,9 @@ export function renderMemoryView() {
         el("div", { className: "row" }, [
           el("span", { className: `tag ${m.kind === "counterexample" ? "tag-danger" : m.state === "candidate" ? "tag-warn" : "tag-info"}`, textContent: m.kind }),
           el("span", { className: "tag", textContent: m.scope }),
+          m.originActor && m.originActor.startsWith("ext_bot:")
+            ? el("span", { className: "tag tag-info", textContent: `외부 봇 제안 (${m.originActor.slice(8)})` })
+            : null,
           el("span", { className: "tag", textContent: m.origin === "gma-hub" ? "gma-hub" : m.state }),
         ]),
         m.usageStats

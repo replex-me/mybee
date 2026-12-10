@@ -90,9 +90,9 @@ export class ContextAssembler {
     const todayStart = localDayStartIso(now);
     const sharedDigests = db
       .prepare(
-        `SELECT bot_id, digest_slot, title, summary_md, created_at
+        `SELECT bot_id, digest_slot, title, summary_md, source_kind, created_at
          FROM digest_items
-         WHERE created_at >= ?
+         WHERE created_at >= ? AND COALESCE(source_kind, 'local') != 'ext_bot'
          ORDER BY created_at DESC
          LIMIT 6`,
       )
@@ -102,8 +102,23 @@ export class ContextAssembler {
         slot: d.digest_slot,
         title: sanitizeShort(d.title, 80),
         summary: sanitizeShort(d.summary_md, 110),
+        sourceKind: d.source_kind || "local",
+        rawText: `${d.title || ""}\n${d.summary_md || ""}`.trim(),
         at: d.created_at,
       }));
+
+    const untrustedContexts = [];
+    for (const d of sharedDigests) {
+      if (d.sourceKind === "local_untrusted" || d.sourceKind === "ext_bot") {
+        untrustedContexts.push({ source: `digest:${d.botId}`, text: d.rawText });
+      }
+    }
+    if (continuation) {
+      untrustedContexts.push({
+        source: `continuation:${continuation.capability || "unknown"}`,
+        text: [continuation.summary || "", continuation.data ? JSON.stringify(continuation.data) : ""].filter(Boolean).join("\n"),
+      });
+    }
 
     const pendingRow = db
       .prepare(`SELECT COUNT(*) AS cnt FROM action_tickets WHERE status IN ('pending', 'countdown')`)
@@ -117,6 +132,7 @@ export class ContextAssembler {
       recentRuns,
       recentDecisions,
       sharedDigests,
+      untrustedContexts,
       pendingInboxCount: pendingRow?.cnt || 0,
       continuation: continuation || null,
     };

@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { buildSanitizedCliEnv } from "../cli-runner.mjs";
-import { isLoopbackHost, resolveBinary, spawnBoundedSubprocess } from "../shared.mjs";
+import { isLoopbackHost, resolveAndValidateLocalOllamaModel, resolveBinary, spawnBoundedSubprocess } from "../shared.mjs";
 
 const HERMES_CACHE_TTL_MS = 30_000;
 const _hermesDetectCache = new Map();
@@ -37,9 +37,34 @@ export function isLoopbackEndpoint(urlStr) {
  * @param {object} bot
  */
 export function assertHermesBillingGuard(cfg = {}, bot = {}) {
+  const endpoint = String(cfg?.hermes?.localEndpoint || "").trim();
+  const hasLoopbackEndpoint = Boolean(endpoint && isLoopbackEndpoint(endpoint));
+  const isOllama = bot?.config?.runtime?.provider === "ollama";
+  const mustBlockCloudModel = bot?.config?.allowCloud === false || cfg?.hermes?.allowApiBilling !== true;
+  if (mustBlockCloudModel && (isOllama || bot?.config?.runtime?.model || hasLoopbackEndpoint)) {
+    const ollamaSpec = resolveAndValidateLocalOllamaModel(
+      bot?.config?.runtime?.model || process.env.MYBEE_OLLAMA_MODEL || process.env.AGENT_KERNEL_OLLAMA_MODEL || "llama3.2",
+    );
+    if (ollamaSpec.isCloud) {
+      throw new Error(
+        `Hermes Ollama cloud model '${ollamaSpec.model}' blocked when paid API billing is disabled or allowCloud=false.`,
+      );
+    }
+  }
+  if (bot?.config?.allowCloud === false) {
+    if (endpoint && !hasLoopbackEndpoint) {
+      throw new Error(
+        "Hermes non-loopback endpoint blocked for local-only bot (allowCloud=false).",
+      );
+    }
+    if (isOllama || hasLoopbackEndpoint) return;
+    throw new Error(
+      "Hermes paid API execution blocked for local-only bot (allowCloud=false): configure runtime.provider='ollama' or a loopback local endpoint.",
+    );
+  }
   if (cfg?.hermes?.allowApiBilling === true) return;
-  if (bot?.config?.runtime?.provider === "ollama") return;
-  if (cfg?.hermes?.localEndpoint && isLoopbackEndpoint(cfg.hermes.localEndpoint)) return;
+  if (isOllama) return;
+  if (hasLoopbackEndpoint) return;
   throw new Error(
     "Hermes paid API execution blocked: set MYBEE_HERMES_ALLOW_API=1 or configure a loopback local endpoint/ollama.",
   );
@@ -152,10 +177,26 @@ function buildIsolatedHermesConfigYaml({ brokerUrl, runToken, cfg, bot }) {
     `      Authorization: ${JSON.stringify(`Bearer ${runToken}`)}`,
   ];
   const endpoint = cfg?.hermes?.localEndpoint || "";
-  if (endpoint) {
+  const allowEndpoint = Boolean(
+    endpoint && (bot?.config?.allowCloud !== false || isLoopbackEndpoint(endpoint)),
+  );
+  const ollamaSpec = resolveAndValidateLocalOllamaModel(
+    bot?.config?.runtime?.model || process.env.MYBEE_OLLAMA_MODEL || process.env.AGENT_KERNEL_OLLAMA_MODEL || "llama3.2",
+  );
+  const mustBlockCloudModel = bot?.config?.allowCloud === false || cfg?.hermes?.allowApiBilling !== true;
+  if (mustBlockCloudModel && ollamaSpec.isCloud) {
+    throw new Error(
+      `Hermes Ollama cloud model '${ollamaSpec.model}' blocked when paid API billing is disabled or allowCloud=false.`,
+    );
+  }
+  const verifiedModel = ollamaSpec.model;
+  if (allowEndpoint) {
     lines.push("model:", `  base_url: ${JSON.stringify(endpoint)}`);
+    if (mustBlockCloudModel || bot?.config?.runtime?.model) {
+      lines.push(`  default: ${JSON.stringify(verifiedModel)}`);
+    }
   } else if (bot?.config?.runtime?.provider === "ollama") {
-    lines.push("model:", '  provider: "ollama"');
+    lines.push("model:", '  provider: "ollama"', `  default: ${JSON.stringify(verifiedModel)}`);
   }
   return `${lines.join("\n")}\n`;
 }

@@ -1,6 +1,6 @@
 import { buildOverview } from "./overview.mjs";
 import { listPolicyRules, revokePolicyRule } from "./policy.mjs";
-import { dispatchMcpCommon } from "./shared.mjs";
+import { dispatchJsonRpcWithBatch, dispatchMcpCommon } from "./shared.mjs";
 
 const OPERATOR_TOOLS = [
   { name: "kernel_status", description: "로컬 에이전트 커널 전체 상태 및 미결재 건수 조회", inputSchema: { type: "object", additionalProperties: false, properties: {} } },
@@ -23,8 +23,14 @@ const OPERATOR_TOOLS = [
  * Handle External Operator Control MCP (`/mcp`) JSON-RPC requests for the user's own CLI.
  * Exposes all 14 control tools with strict BlindVault output redaction.
  */
-export async function handleOperatorMcp(rpc, { db, cfg, broker, scheduler, gma, vault, adapterRegistry, listenPort }) {
-  const common = dispatchMcpCommon(rpc, { name: "mybee-operator", version: "0.2.0" });
+export async function handleOperatorMcp(payload, ctx) {
+  return dispatchJsonRpcWithBatch(payload, (rpc) => handleSingleOperatorRpc(rpc, ctx), {
+    protocolVersion: ctx?.protocolVersion,
+  });
+}
+
+async function handleSingleOperatorRpc(rpc, { db, cfg, broker, scheduler, gma, vault, adapterRegistry, listenPort, extHubPort = 0 }) {
+  const common = dispatchMcpCommon(rpc, { name: "mybee-operator", version: "0.3.0" });
   if (common.handled) return common.response;
   const { id, method, params } = common;
 
@@ -40,7 +46,7 @@ export async function handleOperatorMcp(rpc, { db, cfg, broker, scheduler, gma, 
       const name = params.name;
       const args = params.arguments || {};
       let result;
-      if (name === "kernel_status") result = await buildOverview({ db, cfg, broker, adapterRegistry, gma, listenPort });
+      if (name === "kernel_status") result = await buildOverview({ db, cfg, broker, adapterRegistry, gma, listenPort, extHubPort });
       else if (name === "kernel_inbox") {
         const limit = Math.min(200, Math.max(1, Math.floor(Number(args.limit || 100) || 100)));
         const offset = Math.min(100_000, Math.max(0, Math.floor(Number(args.offset || 0) || 0)));

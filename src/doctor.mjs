@@ -1,7 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createRuntimeAdapterRegistry } from "./adapters/registry.mjs";
-import { LOOPBACK_HOSTS } from "./shared.mjs";
+import { loadConnectorsFromFile } from "./connector-loader.mjs";
+import { isLoopbackHost, LOOPBACK_HOSTS } from "./shared.mjs";
 import { resolveAgeBinary } from "./vault.mjs";
 
 /**
@@ -99,6 +100,70 @@ function collectBaseDoctorChecks({ cfg, db }) {
       status: overlaps ? "fail" : "pass",
       detail: overlaps ? "botsDir resides inside workspaceRoot" : "botsDir is cleanly isolated from workspaceRoot",
     });
+  }
+
+  // 5b. Main port non-loopback host exposure warning (matches isHostAllowed: allowedHosts + allowedOrigins hosts)
+  const effectiveMainHosts = new Set([...(cfg.allowedHosts || [])]);
+  for (const orig of cfg.allowedOrigins || []) {
+    try {
+      const u = new URL(orig);
+      if (u.host) effectiveMainHosts.add(u.host.toLowerCase());
+    } catch {
+      // ignore malformed origin
+    }
+  }
+  const nonLoopbackMainHosts = [...effectiveMainHosts].filter((h) => {
+    try {
+      const hostname = new URL(`http://${h}`).hostname.toLowerCase();
+      return !isLoopbackHost(hostname);
+    } catch {
+      return !isLoopbackHost(h.split(":")[0]);
+    }
+  });
+  if (nonLoopbackMainHosts.length > 0 && !cfg.requireAuth) {
+    checks.push({
+      id: "main_port_exposure",
+      status: "fail",
+      detail: `Main port allows remote Hosts (${nonLoopbackMainHosts.join(", ")}) while MYBEE_REQUIRE_AUTH is disabled`,
+    });
+  } else if (nonLoopbackMainHosts.length > 0) {
+    checks.push({
+      id: "main_port_exposure",
+      status: "warn",
+      detail: `Main port accepts external Host(s): ${nonLoopbackMainHosts.join(", ")} — isolate External Cloud Bots onto separate MYBEE_EXT_HUB_PORT`,
+    });
+  } else {
+    checks.push({
+      id: "main_port_exposure",
+      status: "pass",
+      detail: "Main listener is restricted to loopback hosts",
+    });
+  }
+
+  // 5c. External Hub port isolation & Declarative connectors.json check
+  checks.push({
+    id: "ext_hub_isolation",
+    status: cfg.extHubPort > 0 && cfg.extHubPort !== cfg.port ? "pass" : cfg.extHubPort > 0 ? "fail" : "pass",
+    detail:
+      cfg.extHubPort > 0
+        ? `External Bot Hub isolated on ${cfg.extHubHost || "127.0.0.1"}:${cfg.extHubPort}`
+        : "External Bot Hub disabled (set MYBEE_EXT_HUB_PORT to enable separate listener)",
+  });
+
+  if (cfg.connectorsFile && fs.existsSync(cfg.connectorsFile)) {
+    const connRes = loadConnectorsFromFile(cfg.connectorsFile, { db, allowUnapproved: false, readOnly: true });
+    const badConnectors = connRes.statuses.filter((s) => s.error);
+    checks.push({
+      id: "connectors_file",
+      status: connRes.error || badConnectors.length > 0 || connRes.pendingReapproval ? "warn" : "pass",
+      detail: connRes.error
+        ? `connectors.json rejected: ${connRes.error}`
+        : connRes.pendingReapproval
+          ? "connectors.json changed and awaits human re-approval"
+          : `${connRes.capabilities.length} declarative connector capabilities active`,
+    });
+  } else {
+    checks.push({ id: "connectors_file", status: "pass", detail: "No custom connectors.json configured" });
   }
 
   // 6. Sensitive files or symlinks inside workspaceRoot (deep scan up to depth 12)

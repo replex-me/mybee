@@ -237,6 +237,30 @@ export function openDatabase(dbPath) {
       PRIMARY KEY (bot_id, capability)
     );
 
+    CREATE TABLE IF NOT EXISTS external_bots (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      label TEXT NOT NULL DEFAULT '',
+      token_hash TEXT NOT NULL UNIQUE,
+      token_prefix TEXT NOT NULL,
+      allowed_scopes_json TEXT NOT NULL DEFAULT '[]',
+      include_global INTEGER NOT NULL DEFAULT 0,
+      allowed_tools_json TEXT NOT NULL DEFAULT '[]',
+      allowed_capabilities_json TEXT NOT NULL DEFAULT '[]',
+      daily_proposal_cap INTEGER NOT NULL DEFAULT 10,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      revoked_at TEXT,
+      last_seen_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS kv_meta (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
     CREATE TRIGGER IF NOT EXISTS trg_audit_no_delete
     BEFORE DELETE ON audit_events
     BEGIN
@@ -244,23 +268,65 @@ export function openDatabase(dbPath) {
     END;
   `);
 
-  ensureColumn(db, "bots", "config_sha256", "TEXT NOT NULL DEFAULT ''");
-  ensureColumn(db, "bots", "consecutive_errors", "INTEGER NOT NULL DEFAULT 0");
-  ensureColumn(db, "bots", "was_enabled_before_kill", "INTEGER NOT NULL DEFAULT 0");
-  ensureColumn(db, "bots", "killed_by", "TEXT NOT NULL DEFAULT ''");
-  ensureColumn(db, "action_tickets", "payload_hash", "TEXT NOT NULL DEFAULT ''");
-  ensureColumn(db, "action_tickets", "version", "INTEGER NOT NULL DEFAULT 1");
-  ensureColumn(db, "action_tickets", "pending_promote_json", "TEXT");
-  ensureColumn(db, "action_tickets", "pending_promote_hours", "INTEGER");
-  ensureColumn(db, "action_tickets", "pending_note", "TEXT NOT NULL DEFAULT ''");
-  ensureColumn(db, "action_tickets", "recalled_memory_ids_json", "TEXT NOT NULL DEFAULT '[]'");
-  ensureColumn(db, "runs", "recalled_memory_ids_json", "TEXT NOT NULL DEFAULT '[]'");
-  ensureColumn(db, "runs", "context_summary_json", "TEXT NOT NULL DEFAULT '{}'");
-  ensureColumn(db, "gma_memories", "provenance", "TEXT NOT NULL DEFAULT 'human'");
-  ensureColumn(db, "gma_memories", "remote_id", "TEXT NOT NULL DEFAULT ''");
-  ensureColumn(db, "gma_memories", "sync_status", "TEXT NOT NULL DEFAULT 'local'");
+  runInTx(db, () => {
+    ensureColumn(db, "bots", "config_sha256", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn(db, "bots", "consecutive_errors", "INTEGER NOT NULL DEFAULT 0");
+    ensureColumn(db, "bots", "was_enabled_before_kill", "INTEGER NOT NULL DEFAULT 0");
+    ensureColumn(db, "bots", "killed_by", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn(db, "action_tickets", "payload_hash", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn(db, "action_tickets", "version", "INTEGER NOT NULL DEFAULT 1");
+    ensureColumn(db, "action_tickets", "pending_promote_json", "TEXT");
+    ensureColumn(db, "action_tickets", "pending_promote_hours", "INTEGER");
+    ensureColumn(db, "action_tickets", "pending_note", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn(db, "action_tickets", "recalled_memory_ids_json", "TEXT NOT NULL DEFAULT '[]'");
+    ensureColumn(db, "runs", "recalled_memory_ids_json", "TEXT NOT NULL DEFAULT '[]'");
+    ensureColumn(db, "runs", "context_summary_json", "TEXT NOT NULL DEFAULT '{}'");
+    ensureColumn(db, "gma_memories", "provenance", "TEXT NOT NULL DEFAULT 'human'");
+    ensureColumn(db, "gma_memories", "remote_id", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn(db, "gma_memories", "sync_status", "TEXT NOT NULL DEFAULT 'local'");
+    ensureColumn(db, "gma_memories", "origin_actor", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn(db, "runs", "source_external_bot_id", "TEXT");
+    ensureColumn(db, "action_tickets", "external_bot_id", "TEXT");
+    ensureColumn(db, "action_tickets", "external_request_key", "TEXT");
+    ensureColumn(db, "action_tickets", "connector_sha256", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn(db, "digest_items", "source_kind", "TEXT NOT NULL DEFAULT 'local'");
+    ensureColumn(db, "digest_items", "suggested_action_json", "TEXT");
 
-  initGmaFts(db);
+    const backfillDone = db
+      .prepare(`SELECT value FROM kv_meta WHERE key = 'v03_digest_source_kind_backfill_done'`)
+      .get();
+    if (!backfillDone) {
+      // Preserve untrusted provenance when upgrading existing v0.2 digests to v0.3
+      db.exec(`
+        UPDATE digest_items
+        SET source_kind = 'ext_bot'
+        WHERE run_id IN (SELECT id FROM runs WHERE source_external_bot_id IS NOT NULL);
+        UPDATE digest_items
+        SET source_kind = 'local_untrusted'
+        WHERE source_kind = 'local'
+          AND run_id IN (
+            SELECT id FROM runs
+            WHERE (tainted_sources_json IS NOT NULL AND tainted_sources_json NOT IN ('', '[]'))
+               OR trigger_type LIKE 'gateway:%'
+          );
+      `);
+      db.prepare(
+        `INSERT INTO kv_meta (key, value, updated_at)
+         VALUES ('v03_digest_source_kind_backfill_done', 'true', ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+      ).run(new Date().toISOString());
+    }
+
+    db.exec(`
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_tickets_ext_req
+        ON action_tickets(external_bot_id, external_request_key)
+        WHERE external_bot_id IS NOT NULL AND external_request_key IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_tickets_ext_created
+        ON action_tickets(external_bot_id, created_at DESC);
+    `);
+
+    initGmaFts(db);
+  });
 
   return db;
 }

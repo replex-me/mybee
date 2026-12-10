@@ -30,7 +30,7 @@ function buildNativeStatus(clis) {
 export function createRuntimeAdapterRegistry(opts = {}) {
   const nativeAdapter = {
     id: "native",
-    runTurn: async ({ cfg, cliId, prompt, brokerUrl, runToken, timeoutMs, signal }) =>
+    runTurn: async ({ cfg, cliId, prompt, brokerUrl, runToken, timeoutMs, signal, bot }) =>
       runCliTurn({
         cfg,
         cliId,
@@ -39,6 +39,7 @@ export function createRuntimeAdapterRegistry(opts = {}) {
         runToken,
         timeoutMs,
         signal,
+        bot,
         mockHandler: opts.nativeOpts?.mockHandler || null,
       }),
     cancelBotRuns: async () => 0,

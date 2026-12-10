@@ -149,6 +149,7 @@ export class BlindVault {
           out = out.split(secret).join("[REDACTED_SECRET]");
         }
       }
+      out = out.replace(/mb_ext_[0-9a-f]{32,}/gi, "[REDACTED_EXT_TOKEN]");
       out = out.replace(/sk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}/g, "[REDACTED_KEY]");
       out = out.replace(/Bearer\s+[A-Za-z0-9._~+/=-]{12,}/gi, "Bearer [REDACTED_TOKEN]");
       out = out.replace(/Basic\s+[A-Za-z0-9+/_-]{8,}={0,2}/gi, "Basic [REDACTED_BASIC]");

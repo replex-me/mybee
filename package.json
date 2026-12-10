@@ -1,6 +1,6 @@
 {
   "name": "@replex/mybee",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "MyBee — zero-dependency local-first AI agent control plane and capability broker for running your own CLIs safely 24/7.",
   "license": "Apache-2.0",
   "type": "module",

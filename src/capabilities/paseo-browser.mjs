@@ -2,6 +2,19 @@ import { detectPaseoAsync } from "../adapters/paseo-adapter.mjs";
 
 const MAX_TAINT_CHARS = 16384;
 
+function stripUrlQueryAndHash(rawUrl) {
+  const raw = String(rawUrl || "").trim();
+  if (!raw) return "";
+  try {
+    const u = new URL(raw);
+    u.search = "";
+    u.hash = "";
+    return u.toString();
+  } catch {
+    return raw.split(/[?#]/)[0];
+  }
+}
+
 function validateHandoffHttpUrl(rawUrl) {
   let u;
   try {
@@ -63,7 +76,7 @@ export function createPaseoBrowserCapabilities(opts = {}) {
       defaultLevel: "L0",
       irreversible: false,
       externalEffect: false,
-      untrustedOutput: false,
+      untrustedOutput: true,
       schema: {
         type: "object",
         additionalProperties: false,
@@ -77,9 +90,22 @@ export function createPaseoBrowserCapabilities(opts = {}) {
           throw new Error("Paseo browser listTabs client is not available.");
         }
         const raw = await client.listTabs(input, ctx);
-        const tabs = Array.isArray(raw?.tabs) ? raw.tabs : Array.isArray(raw) ? raw : [];
+        const rawTabs = Array.isArray(raw?.tabs) ? raw.tabs : Array.isArray(raw) ? raw : [];
+        const tabs = rawTabs.map((t) => {
+          const item = t && typeof t === "object" ? { ...t } : { url: String(t || "") };
+          if (typeof item.url === "string") {
+            item.url = stripUrlQueryAndHash(item.url);
+          }
+          return ctx?.vault ? ctx.vault.redactOutput(item) : item;
+        });
+        const taintExcerpt = tabs
+          .map((t) => `${t?.title || ""} ${t?.url || ""}`.trim())
+          .filter(Boolean)
+          .join("\n")
+          .slice(0, MAX_TAINT_CHARS);
         return {
           data: { tabs },
+          taintExcerpt,
           summary: `공유 브라우저 탭 ${tabs.length}개 조회`,
         };
       },

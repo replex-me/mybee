@@ -39,15 +39,34 @@ export function loadBotsFromDir(db, botsDir, opts = {}) {
     }
     if (!filePath) continue;
 
-    const rawText = fs.readFileSync(filePath, "utf8");
-    const spec = filePath.endsWith(".json") ? JSON.parse(rawText) : parseSimpleYaml(rawText);
-    const bot = normalizeBotSpec(spec, filePath, opts.workspaceRoot);
-    if (seenIds.has(bot.id)) {
-      throw new Error(`Duplicate bot id '${bot.id}' in ${filePath}`);
+    try {
+      const rawText = fs.readFileSync(filePath, "utf8");
+      const spec = filePath.endsWith(".json") ? JSON.parse(rawText) : parseSimpleYaml(rawText);
+      const bot = normalizeBotSpec(spec, filePath, opts.workspaceRoot);
+      if (seenIds.has(bot.id)) {
+        throw new Error(`Duplicate bot id '${bot.id}' in ${filePath}`);
+      }
+      upsertBotDefinition(db, bot);
+      seenIds.add(bot.id);
+      loaded.push(getBot(db, bot.id));
+    } catch (err) {
+      if (
+        err?.code === "EXT_PROXY_CONFLICT" ||
+        (err instanceof Error && err.message.startsWith("Cannot overwrite external bot proxy"))
+      ) {
+        console.error(`[mybee] skipping conflicting bot file '${filePath}': ${err.message}`);
+        try {
+          recordAudit(db, "system", "BOT_LOAD_SKIPPED", path.basename(filePath), {
+            filePath,
+            reason: err.message,
+          });
+        } catch {
+          // ignore audit errors if minimal test DB
+        }
+        continue;
+      }
+      throw err;
     }
-    seenIds.add(bot.id);
-    upsertBotDefinition(db, bot);
-    loaded.push(getBot(db, bot.id));
   }
 
   return loaded;
@@ -60,7 +79,35 @@ export function loadBotsFromDir(db, botsDir, opts = {}) {
  */
 export function upsertBotDefinition(db, bot) {
   runInTx(db, () => {
-    const existing = db.prepare(`SELECT id, enabled, killed, config_sha256 FROM bots WHERE id = ?`).get(bot.id);
+    const existing = db.prepare(`SELECT id, enabled, killed, config_sha256, config_json FROM bots WHERE id = ?`).get(bot.id);
+    if (existing?.config_json) {
+      try {
+        const parsedExisting = JSON.parse(existing.config_json);
+        if (parsedExisting?.externalProxy === true) {
+          const conflictErr = new Error(`Cannot overwrite external bot proxy '${bot.id}' with a local bot definition.`);
+          conflictErr.code = "EXT_PROXY_CONFLICT";
+          throw conflictErr;
+        }
+      } catch (err) {
+        if (err?.code === "EXT_PROXY_CONFLICT" || (err instanceof Error && err.message.startsWith("Cannot overwrite external bot proxy"))) {
+          throw err;
+        }
+      }
+    }
+    if (!bot.config?.externalProxy && bot.id.startsWith("ext-")) {
+      const extId = bot.id.slice(4);
+      let hasExtRow = null;
+      try {
+        hasExtRow = db.prepare(`SELECT id FROM external_bots WHERE id = ?`).get(extId);
+      } catch (err) {
+        if (!String(err?.message || "").includes("no such table")) throw err;
+      }
+      if (hasExtRow) {
+        const conflictErr = new Error(`Cannot overwrite external bot proxy '${bot.id}' with a local bot definition.`);
+        conflictErr.code = "EXT_PROXY_CONFLICT";
+        throw conflictErr;
+      }
+    }
     const now = new Date().toISOString();
     const enabledVal = existing ? existing.enabled : bot.enabled ? 1 : 0;
     const killedVal = existing ? existing.killed : 0;
@@ -197,11 +244,14 @@ export function getBot(db, id) {
  * List all bots ordered cleanly.
  * @param {import('node:sqlite').DatabaseSync} db
  */
-export function listBots(db) {
-  return db
+export function listBots(db, opts = {}) {
+  const includeExternalProxies = Boolean(opts?.includeExternalProxies);
+  const all = db
     .prepare(`SELECT id FROM bots ORDER BY enabled DESC, id ASC`)
     .all()
-    .map((r) => getBot(db, r.id));
+    .map((r) => getBot(db, r.id))
+    .filter(Boolean);
+  return includeExternalProxies ? all : all.filter((b) => !b.config?.externalProxy);
 }
 
 function normalizeBotSpec(spec, sourcePath, workspaceRoot = "") {
@@ -210,6 +260,11 @@ function normalizeBotSpec(spec, sourcePath, workspaceRoot = "") {
     .toLowerCase();
   if (!BOT_ID_RE.test(id)) {
     throw new Error(`Invalid bot id '${id}' in ${sourcePath} (must match ${BOT_ID_RE})`);
+  }
+  if ((spec.externalProxy || spec.external_proxy) && id.startsWith("ext-")) {
+    const conflictErr = new Error(`Cannot overwrite external bot proxy '${id}' via local bot YAML in ${sourcePath}`);
+    conflictErr.code = "EXT_PROXY_CONFLICT";
+    throw conflictErr;
   }
   const baseDir = path.dirname(sourcePath);
 
@@ -297,6 +352,34 @@ function normalizeBotSpec(spec, sourcePath, workspaceRoot = "") {
     };
   }
 
+  const allowCloud =
+    spec.cli?.allow_cloud !== undefined
+      ? Boolean(spec.cli.allow_cloud)
+      : spec.allowCloud !== undefined
+        ? Boolean(spec.allowCloud)
+        : true;
+  const cliPrimary = String(spec.cli?.primary || spec.cliPrimary || (allowCloud ? "claude" : "ollama"))
+    .trim()
+    .toLowerCase();
+  const hasExplicitFallback = spec.cli?.fallback !== undefined || spec.cliFallback !== undefined;
+  const cliFallback = String(
+    hasExplicitFallback ? (spec.cli?.fallback ?? spec.cliFallback ?? "") : allowCloud ? "codex" : "",
+  )
+    .trim()
+    .toLowerCase();
+
+  if (!allowCloud) {
+    if (cliPrimary !== "ollama" && cliPrimary !== "auto") {
+      throw new Error(`Local-only bot '${id}' (allow_cloud=false) cannot use cloud CLI '${cliPrimary}' in ${sourcePath}`);
+    }
+    if (cliFallback && cliFallback !== "ollama") {
+      throw new Error(`Local-only bot '${id}' (allow_cloud=false) cannot configure cloud fallback '${cliFallback}' in ${sourcePath}`);
+    }
+    if (runtimeSpec?.adapter === "paseo") {
+      throw new Error(`Local-only bot '${id}' (allow_cloud=false) cannot use Paseo adapter in ${sourcePath}`);
+    }
+  }
+
   const config = {
     promptTemplate: String(spec.prompt || spec.promptTemplate || ""),
     filterArgs: Array.isArray(spec.trigger?.args) ? spec.trigger.args : [],
@@ -305,6 +388,7 @@ function normalizeBotSpec(spec, sourcePath, workspaceRoot = "") {
     allowedFeedDomains,
     continueOnApprove: spec.continue_on_approve || spec.continueOnApprove || null,
     dryRunSample: spec.dryRunSample || null,
+    allowCloud,
     runtime: runtimeSpec,
     sourcePath,
   };
@@ -322,8 +406,8 @@ function normalizeBotSpec(spec, sourcePath, workspaceRoot = "") {
     id,
     name: String(spec.displayName || spec.name || id),
     role: String(spec.role || ""),
-    cliPrimary: String(spec.cli?.primary || spec.cliPrimary || "claude"),
-    cliFallback: String(spec.cli?.fallback ?? spec.cliFallback ?? "codex"),
+    cliPrimary,
+    cliFallback,
     schedule: String(spec.trigger?.cron || spec.schedule || ""),
     filterCmd: String(filterCmd),
     dailyRunCap,

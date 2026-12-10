@@ -1,0 +1,77 @@
+{
+  "connectors": [
+    {
+      "type": "upstream_mcp",
+      "serverName": "playwright-mcp",
+      "enabled": false,
+      "url": "http://127.0.0.1:8931/mcp",
+      "allowPublicSsrfCheck": true,
+      "tools": [
+        {
+          "name": "ext.playwright_navigate",
+          "upstreamToolName": "browser_navigate",
+          "title": "Playwright MCP 페이지 이동 (승인 필요)",
+          "defaultLevel": "L2",
+          "externalBotAllowed": false,
+          "targetFields": ["url"],
+          "schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["url"],
+            "properties": {
+              "url": {
+                "type": "string",
+                "pattern": "^https://",
+                "maxLength": 500,
+                "description": "열어볼 HTTPS URL"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "type": "upstream_mcp",
+      "serverName": "notion-mcp",
+      "enabled": false,
+      "url": "https://mcp.notion.com/mcp",
+      "authTokenVaultKey": "notion.mcp_token",
+      "allowPublicSsrfCheck": false,
+      "tools": [
+        {
+          "name": "ext.notion_create_page",
+          "upstreamToolName": "notion-create-pages",
+          "title": "Notion 새 페이지 초안 등록 (L2)",
+          "defaultLevel": "L2",
+          "externalBotAllowed": true,
+          "schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["title", "content"],
+            "properties": {
+              "title": { "type": "string", "maxLength": 140 },
+              "content": { "type": "string", "maxLength": 4000 }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "type": "restricted_cli",
+      "name": "ext.apple_shortcut_daily_note",
+      "title": "Apple Shortcuts 지정 단축어 실행 (고정 인자)",
+      "enabled": false,
+      "defaultLevel": "L2",
+      "externalBotAllowed": true,
+      "bin": "/usr/bin/shortcuts",
+      "fixedArgs": ["run", "MyBeeDailyInbox"],
+      "argSlots": [],
+      "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [],
+        "properties": {}
+      }
+    }
+  ]
+}

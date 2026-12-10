@@ -1,6 +1,7 @@
 import { createCalendarCapabilities } from "./calendar.mjs";
 import { createDigestCapabilities } from "./digest.mjs";
 import { createFileCapabilities } from "./files.mjs";
+import { createHandoffCapabilities } from "./handoff.mjs";
 import { createMailCapabilities } from "./mail.mjs";
 import { createMemoryContextCapabilities } from "./memory-context.mjs";
 import { createPaseoBrowserCapabilities } from "./paseo-browser.mjs";
@@ -22,6 +23,7 @@ export function buildCapabilityRegistry(opts = {}) {
     ...createCalendarCapabilities(opts),
     ...createMemoryContextCapabilities(),
     ...createPaseoBrowserCapabilities(opts),
+    ...createHandoffCapabilities(),
     ...(Array.isArray(opts.extraCapabilities) ? opts.extraCapabilities : []),
   ];
   const map = new Map();
@@ -77,6 +79,9 @@ export function validateCapabilityInput(cap, input) {
       throw new Error(`Missing required field '${reqKey}' for ${cap.name}`);
     }
   }
+  if (typeof cap.validate === "function") {
+    cap.validate(clean);
+  }
   return clean;
 }
 
@@ -87,6 +92,21 @@ function assertSchemaType(capName, key, val, spec) {
     if (typeof val !== "string") throw new Error(`Field '${key}' for ${capName} must be a string.`);
     if (Array.isArray(spec?.enum) && !spec.enum.includes(val)) {
       throw new Error(`Field '${key}' for ${capName} must be one of: ${spec.enum.join(", ")}`);
+    }
+    if (Number.isInteger(spec?.minLength) && val.length < spec.minLength) {
+      throw new Error(`Field '${key}' for ${capName} is shorter than minLength ${spec.minLength}.`);
+    }
+    if (Number.isInteger(spec?.maxLength) && val.length > spec.maxLength) {
+      throw new Error(`Field '${key}' for ${capName} exceeds maxLength ${spec.maxLength}.`);
+    }
+    if (typeof spec?.pattern === "string" && spec.pattern) {
+      if (spec.pattern.length > 200) {
+        throw new Error(`Schema pattern too long for ${capName}.${key}`);
+      }
+      const re = new RegExp(spec.pattern);
+      if (!re.test(val)) {
+        throw new Error(`Field '${key}' for ${capName} does not match required pattern.`);
+      }
     }
   } else if (expected === "number") {
     if (typeof val !== "number" || !Number.isFinite(val)) {

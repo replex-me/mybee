@@ -262,6 +262,17 @@ export function spawnBoundedSubprocess({
   });
 }
 
+export const SUPPORTED_MCP_VERSIONS = ["2025-06-18", "2025-03-26"];
+
+/**
+ * Check whether an incoming HTTP JSON-RPC payload is a 2025-03-26 batch array.
+ * @param {unknown} payload
+ * @returns {boolean}
+ */
+export function isJsonRpcBatch(payload) {
+  return Array.isArray(payload);
+}
+
 /**
  * Validate a JSON-RPC 2.0 request object and handle standard MCP lifecycle methods
  * (`initialize`, `notifications/initialized`, `ping`, and notification suppression).
@@ -274,7 +285,7 @@ export function dispatchMcpCommon(rpc, serverInfo) {
   if (Array.isArray(rpc)) {
     return {
       handled: true,
-      response: { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Batch requests are not supported." } },
+      response: { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Batch requests must use batch dispatcher." } },
     };
   }
   if (!rpc || typeof rpc !== "object") {
@@ -283,16 +294,40 @@ export function dispatchMcpCommon(rpc, serverInfo) {
       response: { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid JSON-RPC request." } },
     };
   }
-  const isNotification = !Object.hasOwn(rpc, "id") || rpc.id === undefined;
+  const hasId = Object.hasOwn(rpc, "id") && rpc.id !== undefined;
+  const hasMethod = typeof rpc.method === "string" && rpc.method.length > 0;
+  const isClientResponse = hasId && !hasMethod && (Object.hasOwn(rpc, "result") || Object.hasOwn(rpc, "error"));
+  if (isClientResponse) {
+    return { handled: true, response: null };
+  }
   const { id = null, method, params = {} } = rpc;
+  if (!hasMethod) {
+    return {
+      handled: true,
+      response: { jsonrpc: "2.0", id: hasId ? id : null, error: { code: -32600, message: "Invalid JSON-RPC request: method is required." } },
+    };
+  }
+  const isNotification = !hasId;
   if (method === "initialize") {
+    if (isNotification) {
+      return {
+        handled: true,
+        response: { jsonrpc: "2.0", id: null, error: { code: -32600, message: "initialize requires a JSON-RPC id." } },
+      };
+    }
+    const requested = typeof params?.protocolVersion === "string" ? params.protocolVersion.trim() : "";
+    const negotiated = requested
+      ? SUPPORTED_MCP_VERSIONS.includes(requested)
+        ? requested
+        : "2025-03-26"
+      : "2025-03-26";
     return {
       handled: true,
       response: {
         jsonrpc: "2.0",
         id,
         result: {
-          protocolVersion: "2024-11-05",
+          protocolVersion: negotiated,
           capabilities: { tools: {} },
           serverInfo,
         },
@@ -305,5 +340,60 @@ export function dispatchMcpCommon(rpc, serverInfo) {
   if (isNotification) {
     return { handled: true, response: null };
   }
-  return { handled: false, id, method: String(method || ""), params: params && typeof params === "object" ? params : {} };
+  return { handled: false, id, method, params: params && typeof params === "object" ? params : {} };
+}
+
+/**
+ * Dispatch either a single JSON-RPC object or a 2025-03-26 JSON-RPC batch array to a single-request handler.
+ * Empty batches, batches containing `initialize`, or batches sent under `2025-06-18` fail with -32600.
+ *
+ * @param {unknown} payload
+ * @param {(rpc: object) => Promise<object | null>} singleHandler
+ * @param {{ protocolVersion?: string }} [opts]
+ * @returns {Promise<object | object[] | null>}
+ */
+export async function dispatchJsonRpcWithBatch(payload, singleHandler, opts = {}) {
+  if (!Array.isArray(payload)) {
+    return singleHandler(payload);
+  }
+  if (opts?.protocolVersion === "2025-06-18") {
+    return { jsonrpc: "2.0", id: null, error: { code: -32600, message: "JSON-RPC batching is not supported in MCP 2025-06-18." } };
+  }
+  if (payload.length === 0) {
+    return { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Empty batch request." } };
+  }
+  if (payload.length > 20) {
+    return { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Batch request exceeds limit (20)." } };
+  }
+  if (payload.some((item) => item && typeof item === "object" && item.method === "initialize")) {
+    return { jsonrpc: "2.0", id: null, error: { code: -32600, message: "initialize cannot be batched." } };
+  }
+  const results = [];
+  for (const item of payload) {
+    const out = await singleHandler(item);
+    if (out !== null && out !== undefined) results.push(out);
+  }
+  return results.length > 0 ? results : null;
+}
+
+/**
+ * Normalize an Ollama model identifier and reject cloud tags/variants (including spaces before/after ':' or '@').
+ * @param {string} rawModel
+ * @returns {{ model: string, isCloud: boolean }}
+ */
+export function resolveAndValidateLocalOllamaModel(rawModel) {
+  const model = String(rawModel || "").trim() || "llama3.2";
+  const hasWhitespace = /\s/.test(model);
+  const compact = model.replace(/\s+/g, "");
+  const withoutDigest = compact.split("@")[0];
+  const lastColon = withoutDigest.lastIndexOf(":");
+  const namePart = lastColon !== -1 ? withoutDigest.slice(0, lastColon) : withoutDigest;
+  const tagPart = lastColon !== -1 ? withoutDigest.slice(lastColon + 1) : "";
+  const isCloud =
+    hasWhitespace ||
+    /^cloud$/i.test(tagPart) ||
+    /-cloud$/i.test(tagPart) ||
+    /:cloud(?:$|[-@])/i.test(compact) ||
+    /(?:^|\/)(?:[^/]*-)?cloud$/i.test(namePart);
+  return { model, isCloud };
 }

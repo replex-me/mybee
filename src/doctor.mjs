@@ -1,9 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createRuntimeAdapterRegistry } from "./adapters/registry.mjs";
+import { LOOPBACK_HOSTS } from "./shared.mjs";
 import { resolveAgeBinary } from "./vault.mjs";
-
-const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
 
 /**
  * Self-audit security and runtime health checks (`mybee doctor`).

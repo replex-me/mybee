@@ -1,7 +1,13 @@
 import crypto from "node:crypto";
-import { recordAudit } from "./db.mjs";
+import { recordAudit, runInTx } from "./db.mjs";
+import {
+  recallFromRemote,
+  syncCorrectionToRemote,
+  syncDeleteToRemote,
+  syncRecordToRemote,
+} from "./gma-remote.mjs";
+import { httpError, normalizeKey, sanitizeLine } from "./shared.mjs";
 
-const CTRL_BIDI_RE = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g;
 const GRAPH_RELATIONS = new Set(["supports", "contradicts", "refines", "requires", "opposes", "related"]);
 const CONFLICT_RELATIONS = new Set(["contradicts", "opposes"]);
 const VALID_KINDS = new Set([
@@ -67,7 +73,7 @@ export class GmaBridge {
     links = [],
   }) {
     const cleanText = String(text || "").trim();
-    if (!cleanText) throw statusError(400, "Memory text is required.");
+    if (!cleanText) throw httpError(400, "Memory text is required.");
     const normKind = normalizeKind(kind);
     const normProv = actor === "human" || provenance === "human" ? "human" : "agent";
     const normState = state === "candidate" ? "candidate" : "active";
@@ -156,12 +162,12 @@ export class GmaBridge {
 
     runInTx(this.db, () => {
       const existing = this.db.prepare(`SELECT * FROM gma_memories WHERE id = ?`).get(id);
-      if (!existing) throw statusError(404, `Memory not found: ${id}`);
+      if (!existing) throw httpError(404, `Memory not found: ${id}`);
       if (existing.state !== "candidate") {
-        throw statusError(409, `Memory ${id} is not a candidate (state=${existing.state}).`);
+        throw httpError(409, `Memory ${id} is not a candidate (state=${existing.state}).`);
       }
       const nextText = opts.text !== undefined ? String(opts.text).trim() : existing.text;
-      if (!nextText) throw statusError(400, "Adopted memory text cannot be empty.");
+      if (!nextText) throw httpError(400, "Adopted memory text cannot be empty.");
       const nextCond = opts.condition !== undefined ? String(opts.condition).trim() : existing.condition_text;
       const nextKind = opts.kind !== undefined ? normalizeKind(opts.kind) : existing.kind;
       const nextScope = opts.scope !== undefined ? String(opts.scope).trim() || existing.scope : existing.scope;
@@ -174,7 +180,7 @@ export class GmaBridge {
            WHERE id = ? AND state = 'candidate'`,
         )
         .run(nextKind, nextScope, nextText, nextCond, initialSync, now, id);
-      if (upd.changes !== 1) throw statusError(409, `Concurrent state change prevented candidate adoption: ${id}`);
+      if (upd.changes !== 1) throw httpError(409, `Concurrent state change prevented candidate adoption: ${id}`);
 
       this.db
         .prepare(`INSERT INTO gma_links (id, from_id, to_id, relation, reason, created_at) VALUES (?, ?, ?, 'adopted', ?, ?)`)
@@ -217,7 +223,7 @@ export class GmaBridge {
    */
   correct({ id, text, condition, relation = "refines", reason = "User correction", actor = "human" }) {
     const cleanText = String(text || "").trim();
-    if (!cleanText) throw statusError(400, "Corrected memory text is required.");
+    if (!cleanText) throw httpError(400, "Corrected memory text is required.");
     const nextId = crypto.randomUUID();
     const now = new Date().toISOString();
     let existing = null;
@@ -225,15 +231,15 @@ export class GmaBridge {
 
     runInTx(this.db, () => {
       existing = this.db.prepare(`SELECT * FROM gma_memories WHERE id = ?`).get(id);
-      if (!existing) throw statusError(404, `Memory not found: ${id}`);
+      if (!existing) throw httpError(404, `Memory not found: ${id}`);
       if (existing.state !== "active") {
-        throw statusError(409, `Memory ${id} is already '${existing.state}' and cannot be superseded again.`);
+        throw httpError(409, `Memory ${id} is already '${existing.state}' and cannot be superseded again.`);
       }
       const upd = this.db
         .prepare(`UPDATE gma_memories SET state = 'superseded', updated_at = ? WHERE id = ? AND state = 'active'`)
         .run(now, id);
       if (upd.changes !== 1) {
-        throw statusError(409, `Concurrent modification prevented correction of memory ${id}`);
+        throw httpError(409, `Concurrent modification prevented correction of memory ${id}`);
       }
       nextCond = condition !== undefined ? String(condition).trim() : existing.condition_text;
       const normProv = actor === "human" ? "human" : existing.provenance || "human";
@@ -290,12 +296,12 @@ export class GmaBridge {
     let existing = null;
     runInTx(this.db, () => {
       existing = this.db.prepare(`SELECT * FROM gma_memories WHERE id = ?`).get(id);
-      if (!existing) throw statusError(404, `Memory not found: ${id}`);
+      if (!existing) throw httpError(404, `Memory not found: ${id}`);
       if (existing.state === "withdrawn") {
-        throw statusError(409, `Memory ${id} is already withdrawn.`);
+        throw httpError(409, `Memory ${id} is already withdrawn.`);
       }
       if (!opts.allowCandidate && existing.state === "superseded") {
-        throw statusError(409, `Memory ${id} is already superseded.`);
+        throw httpError(409, `Memory ${id} is already superseded.`);
       }
       const now = new Date().toISOString();
       this.db.prepare(`UPDATE gma_memories SET state = 'withdrawn', updated_at = ? WHERE id = ?`).run(now, id);
@@ -318,11 +324,11 @@ export class GmaBridge {
    */
   addLink({ fromId, toId, relation, reason = "" }) {
     if (!GRAPH_RELATIONS.has(relation)) {
-      throw statusError(400, `Unsupported relation '${relation}'.`);
+      throw httpError(400, `Unsupported relation '${relation}'.`);
     }
     const fromRow = this.db.prepare(`SELECT id FROM gma_memories WHERE id = ?`).get(fromId);
     const toRow = this.db.prepare(`SELECT id FROM gma_memories WHERE id = ?`).get(toId);
-    if (!fromRow || !toRow) throw statusError(404, "Both source and target memory IDs must exist.");
+    if (!fromRow || !toRow) throw httpError(404, "Both source and target memory IDs must exist.");
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
     this.db
@@ -598,7 +604,7 @@ export class GmaBridge {
    * @param {{ scope?: string, query?: string, state?: string, includeInactive?: boolean, limit?: number }} [opts]
    * @returns {Array<object>}
    */
-  list({ scope = "", query = "", state = "", includeInactive = false, limit = 50 } = {}) {
+  _buildListWhere({ scope = "", query = "", state = "", includeInactive = false } = {}) {
     const conds = [];
     const args = [];
     if (state === "all" || includeInactive) {
@@ -636,9 +642,31 @@ export class GmaBridge {
       }
     }
     const where = conds.length ? `WHERE ${conds.join(" AND ")}` : "";
+    return { where, args };
+  }
+
+  /**
+   * Count memories matching filter criteria without pagination cap.
+   * @param {{ scope?: string, query?: string, state?: string, includeInactive?: boolean }} [opts]
+   * @returns {number}
+   */
+  countList(opts = {}) {
+    const { where, args } = this._buildListWhere(opts);
+    return this.db.prepare(`SELECT COUNT(*) AS cnt FROM gma_memories ${where}`).get(...args)?.cnt || 0;
+  }
+
+  /**
+   * List memories with optional scope, query, state filter, limit/offset pagination, and usage/evidence stats.
+   * @param {{ scope?: string, query?: string, state?: string, includeInactive?: boolean, limit?: number, offset?: number }} [opts]
+   * @returns {Array<object>}
+   */
+  list({ scope = "", query = "", state = "", includeInactive = false, limit = 50, offset = 0 } = {}) {
+    const { where, args } = this._buildListWhere({ scope, query, state, includeInactive });
+    const lim = Math.min(200, Math.max(1, Math.floor(Number(limit) || 50)));
+    const off = Math.max(0, Math.floor(Number(offset) || 0));
     const rows = this.db
-      .prepare(`SELECT * FROM gma_memories ${where} ORDER BY updated_at DESC LIMIT ?`)
-      .all(...args, Math.min(200, Math.max(1, limit)));
+      .prepare(`SELECT * FROM gma_memories ${where} ORDER BY updated_at DESC LIMIT ? OFFSET ?`)
+      .all(...args, lim, off);
     return rows.map((r) => this._hydrateRow(r));
   }
 
@@ -873,205 +901,29 @@ export class GmaBridge {
     promise.finally(() => this._syncTasks.delete(promise));
   }
 
-  async _syncRecordToRemote(memId, { scope, kind, text, condition, source, actor }) {
-    if (!this.gmaUrl || !this.gmaToken) return;
-    try {
-      const out = await this._callRemoteTool("memory_record", {
-        scope: mapScopeToRemote(scope),
-        kind: mapKindToRemote(kind),
-        text,
-        condition: condition || undefined,
-        source,
-        actor,
-      });
-      const remoteId = out?.id ? String(out.id) : "";
-      this.db
-        .prepare(`UPDATE gma_memories SET remote_id = ?, sync_status = ? WHERE id = ?`)
-        .run(remoteId, remoteId ? "synced" : "synced_no_id", memId);
-    } catch (err) {
-      this.db.prepare(`UPDATE gma_memories SET sync_status = 'sync_failed' WHERE id = ?`).run(memId);
-      recordAudit(this.db, "system", "GMA_REMOTE_SYNC_FAILED", memId, {
-        op: "record",
-        error: String(err?.message || err).slice(0, 240),
-      });
-    }
+  _remoteCtx() {
+    return {
+      db: this.db,
+      gmaUrl: this.gmaUrl,
+      gmaToken: this.gmaToken,
+      fetcher: this.fetcher,
+    };
   }
 
-  async _syncCorrectionToRemote(nextId, prevRow, { text, condition, reason, actor }) {
-    if (!this.gmaUrl || !this.gmaToken) return;
-    try {
-      if (prevRow.remote_id) {
-        const out = await this._callRemoteTool("memory_correct", {
-          id: prevRow.remote_id,
-          text,
-          condition: condition || undefined,
-          kind: mapKindToRemote(prevRow.kind),
-          scope: mapScopeToRemote(prevRow.scope),
-          reason,
-          actor,
-        });
-        const remoteId = out?.id ? String(out.id) : prevRow.remote_id;
-        this.db.prepare(`UPDATE gma_memories SET remote_id = ?, sync_status = 'synced' WHERE id = ?`).run(remoteId, nextId);
-      } else {
-        await this._syncRecordToRemote(nextId, {
-          scope: prevRow.scope,
-          kind: prevRow.kind,
-          text,
-          condition,
-          source: "kernel_correction",
-          actor,
-        });
-      }
-    } catch (err) {
-      this.db.prepare(`UPDATE gma_memories SET sync_status = 'sync_failed' WHERE id = ?`).run(nextId);
-      recordAudit(this.db, "system", "GMA_REMOTE_SYNC_FAILED", nextId, {
-        op: "correct",
-        error: String(err?.message || err).slice(0, 240),
-      });
-    }
+  _syncRecordToRemote(memId, payload) {
+    return syncRecordToRemote(this._remoteCtx(), memId, payload);
   }
 
-  async _syncDeleteToRemote(memId, remoteId, reason) {
-    if (!this.gmaUrl || !this.gmaToken || !remoteId) return;
-    try {
-      await this._callRemoteTool("memory_delete", { id: remoteId, reason, actor: "human" });
-      this.db.prepare(`UPDATE gma_memories SET sync_status = 'withdrawn_synced' WHERE id = ?`).run(memId);
-    } catch (err) {
-      this.db.prepare(`UPDATE gma_memories SET sync_status = 'sync_failed' WHERE id = ?`).run(memId);
-      recordAudit(this.db, "system", "GMA_REMOTE_SYNC_FAILED", memId, {
-        op: "withdraw",
-        error: String(err?.message || err).slice(0, 240),
-      });
-    }
+  _syncCorrectionToRemote(nextId, prevRow, payload) {
+    return syncCorrectionToRemote(this._remoteCtx(), nextId, prevRow, payload);
   }
 
-  async _recallFromRemote({ scope, query, tokens = [], limit }) {
-    const allowedRemoteScopes = new Set(["global", "default"]);
-    const mappedScope = scope ? mapScopeToRemote(scope) : "";
-    if (mappedScope) allowedRemoteScopes.add(mappedScope);
-
-    const cleanTokens = Array.isArray(tokens) && tokens.length > 0 ? tokens : extractRecallTokens(query);
-    const queries = [];
-    for (const tok of cleanTokens.slice(0, 4)) {
-      queries.push(
-        this._callRemoteTool("memory_search", {
-          query: tok,
-          limit: Math.max(8, limit),
-          hops: 2,
-        }),
-      );
-    }
-    queries.push(this._callRemoteTool("memory_list", { scope: mappedScope || "global", limit: 6 }));
-    queries.push(this._callRemoteTool("memory_list", { scope: "default", limit: 6 }));
-    if (mappedScope && mappedScope !== "global") {
-      queries.push(this._callRemoteTool("memory_list", { scope: "global", limit: 6 }));
-    }
-
-    const results = await Promise.allSettled(queries);
-    const recordsById = new Map();
-    let anyFulfilled = false;
-    for (const res of results) {
-      if (res.status === "fulfilled") {
-        anyFulfilled = true;
-        const recs = Array.isArray(res.value?.records) ? res.value.records : [];
-        for (const r of recs) {
-          if (r?.id && !recordsById.has(r.id)) recordsById.set(r.id, r);
-        }
-      }
-    }
-    if (!anyFulfilled) {
-      throw new Error("Remote GMA hub unreachable");
-    }
-
-    const mapped = [];
-    for (const r of recordsById.values()) {
-      const text = String(r?.text || "").trim();
-      if (!text) continue;
-      const recState = String(r?.state || "current");
-      if (recState === "withdrawn" || recState === "superseded" || recState === "candidate") continue;
-      const rScope = String(r?.context?.scope || r?.scope || "default");
-      if (scope && !allowedRemoteScopes.has(rScope)) continue;
-      const cond = String(r?.context?.condition || r?.condition || "");
-      const hay = `${text}\n${cond}`.toLowerCase();
-      const matchedTokens = cleanTokens.filter((tok) => hay.includes(tok.toLowerCase()));
-      const kind = mapKindFromRemote(r.kind);
-      const kindBoost = kind === "counterexample" ? 1.7 : kind === "rule" ? 1.2 : 0.9;
-      const score = Number((1.8 + kindBoost + matchedTokens.length * 3.0).toFixed(2));
-      const matchReason =
-        matchedTokens.length > 0
-          ? `gma-hub (${matchedTokens.slice(0, 2).map((t) => `'${t}'`).join(", ")} 일치)`
-          : "gma-hub 공유 기억";
-
-      const ev = r?.evidence || {};
-      const supportCount = Array.isArray(ev.support_groups) ? ev.support_groups.length : 0;
-      const opposeCount = Array.isArray(ev.opposition_groups) ? ev.opposition_groups.length : 0;
-
-      mapped.push({
-        id: `remote:${r.id}`,
-        remoteId: String(r.id),
-        kind,
-        scope: unmapRemoteScope(rScope),
-        text,
-        condition: cond,
-        provenance: "human",
-        state: "active",
-        origin: "gma-hub",
-        syncStatus: "remote_shared",
-        usageStats: {
-          injected: Number(ev.usage_count || 0),
-          approved: supportCount,
-          edited: 0,
-          rejected: opposeCount,
-        },
-        score,
-        matchReason,
-        createdAt: r.recorded_at || new Date().toISOString(),
-        updatedAt: r.recorded_at || new Date().toISOString(),
-        links: Array.isArray(r.links) ? r.links : [],
-      });
-    }
-    return mapped;
+  _syncDeleteToRemote(memId, remoteId, reason) {
+    return syncDeleteToRemote(this._remoteCtx(), memId, remoteId, reason);
   }
 
-  async _callRemoteTool(toolName, args) {
-    if (!this.gmaUrl || !this.gmaToken) return null;
-    const controller = new AbortController();
-    const t = setTimeout(() => controller.abort(), 2000);
-    try {
-      const resp = await this.fetcher(this.gmaUrl, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Accept: "application/json, text/event-stream",
-          Authorization: `Bearer ${this.gmaToken}`,
-        },
-        body: JSON.stringify({
-          jsonrpc: "2.0",
-          id: 1,
-          method: "tools/call",
-          params: { name: toolName, arguments: args },
-        }),
-        signal: controller.signal,
-      });
-      if (!resp.ok) {
-        throw new Error(`Remote GMA HTTP ${resp.status}`);
-      }
-      const rpc = await resp.json();
-      if (rpc?.error) throw new Error(rpc.error.message || "Remote RPC error");
-      if (rpc?.result?.isError) {
-        const msg = rpc.result?.content?.[0]?.text || "Remote tool error";
-        throw new Error(msg);
-      }
-      const txt = rpc?.result?.content?.[0]?.text;
-      if (!txt) return {};
-      try {
-        return JSON.parse(txt);
-      } catch {
-        return { text: txt };
-      }
-    } finally {
-      clearTimeout(t);
-    }
+  _recallFromRemote(params) {
+    return recallFromRemote(this._remoteCtx(), params);
   }
 }
 
@@ -1191,11 +1043,7 @@ function appendReason(map, id, reason) {
 }
 
 function normalizeForDedup(s) {
-  return String(s || "").normalize("NFKC").replace(CTRL_BIDI_RE, "").replace(/\s+/g, " ").trim().toLowerCase();
-}
-
-function sanitizeLine(raw, maxLen) {
-  return String(raw || "").replace(CTRL_BIDI_RE, " ").replace(/\s+/g, " ").trim().slice(0, maxLen);
+  return normalizeKey(s).replace(/\s+/g, " ").trim();
 }
 
 function clipText(s, maxLen) {
@@ -1205,51 +1053,4 @@ function clipText(s, maxLen) {
 function normalizeKind(kind) {
   const k = String(kind || "rule").trim().toLowerCase();
   return VALID_KINDS.has(k) ? k : "rule";
-}
-
-function mapScopeToRemote(scope) {
-  const s = String(scope || "global").replace(/[^a-zA-Z0-9_.-]/g, "-").slice(0, 64);
-  return s || "default";
-}
-
-function unmapRemoteScope(remoteScope) {
-  if (remoteScope.startsWith("bot-")) return `bot:${remoteScope.slice(4)}`;
-  return remoteScope;
-}
-
-function mapKindToRemote(kind) {
-  const kindMap = {
-    rule: "principle",
-    preference: "belief",
-    counterexample: "observation",
-  };
-  return kindMap[kind] || (["observation", "belief", "principle", "goal", "procedure", "question"].includes(kind) ? kind : "observation");
-}
-
-function mapKindFromRemote(remoteKind) {
-  if (remoteKind === "principle") return "rule";
-  if (remoteKind === "belief") return "preference";
-  return remoteKind || "observation";
-}
-
-function runInTx(db, fn) {
-  db.exec("BEGIN IMMEDIATE");
-  try {
-    const out = fn();
-    db.exec("COMMIT");
-    return out;
-  } catch (err) {
-    try {
-      db.exec("ROLLBACK");
-    } catch {
-      // ignore rollback errors
-    }
-    throw err;
-  }
-}
-
-function statusError(statusCode, message) {
-  const err = new Error(message);
-  err.statusCode = statusCode;
-  return err;
 }

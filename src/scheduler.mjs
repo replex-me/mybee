@@ -7,7 +7,8 @@ import { getBot, listBots } from "./bot-loader.mjs";
 import { buildSanitizedCliEnv, detectClisAsync, runCliTurn } from "./cli-runner.mjs";
 import { localDayKey } from "./config.mjs";
 import { ContextAssembler } from "./context.mjs";
-import { recordAudit } from "./db.mjs";
+import { recordAudit, runInTx } from "./db.mjs";
+import { httpError, safeParseJson } from "./shared.mjs";
 
 /**
  * Check whether a standard 5-field cron expression matches a given Date (local time),
@@ -83,7 +84,9 @@ export class BotScheduler {
     this.contextAssembler = new ContextAssembler();
     this._timer = null;
     this._lastMinuteKey = "";
+    this._stopping = false;
     this._inFlight = new Set();
+    this._inFlightPromises = new Set();
     this._activeControllers = new Map();
   }
 
@@ -92,17 +95,51 @@ export class BotScheduler {
    */
   start() {
     if (this._timer) return;
-    this._timer = setInterval(() => this.tick().catch(() => {}), 30000);
+    this._timer = setInterval(() => {
+      this.tick().catch((err) => {
+        console.error("[mybee] scheduler tick error:", err?.message || err);
+      });
+    }, 30000);
+    if (typeof this._timer.unref === "function") this._timer.unref();
   }
 
   /**
-   * Stop the background cron ticker.
+   * Stop the background cron ticker and abort any in-flight CLI turns.
    */
   stop() {
+    this._stopping = true;
     if (this._timer) {
       clearInterval(this._timer);
       this._timer = null;
     }
+    for (const ctrl of this._activeControllers.values()) {
+      try {
+        ctrl.abort();
+      } catch {
+        // ignore abort failures
+      }
+    }
+    if (this.adapterRegistry && typeof this.adapterRegistry.cancelAllRuns === "function") {
+      const cancelPromise = Promise.resolve(this.adapterRegistry.cancelAllRuns(this.cfg)).catch(() => {});
+      this._inFlightPromises.add(cancelPromise);
+      cancelPromise.finally(() => this._inFlightPromises.delete(cancelPromise));
+    }
+  }
+
+  /**
+   * Wait briefly for aborted/in-flight bot runs to finish writing final DB state during shutdown.
+   * @param {number} [timeoutMs]
+   */
+  async waitForIdle(timeoutMs = 2000) {
+    if (this._inFlightPromises.size === 0) return;
+    let timer = null;
+    await Promise.race([
+      Promise.allSettled([...this._inFlightPromises]),
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+        if (typeof timer.unref === "function") timer.unref();
+      }),
+    ]).finally(() => clearTimeout(timer));
   }
 
   /**
@@ -110,6 +147,7 @@ export class BotScheduler {
    * @param {Date} [now]
    */
   async tick(now = new Date()) {
+    if (this._stopping) return [];
     const minuteKey = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}-${now.getHours()}-${now.getMinutes()}`;
     if (minuteKey === this._lastMinuteKey) return [];
     this._lastMinuteKey = minuteKey;
@@ -130,16 +168,19 @@ export class BotScheduler {
    * @param {{ triggerType?: string, dryRun?: boolean, userInstruction?: string, continuation?: object|null, continueOnApprove?: object|null }} [opts]
    */
   async runBot(botId, opts = {}) {
+    if (this._stopping) {
+      throw httpError(503, "Scheduler is shutting down.");
+    }
     const bot = getBot(this.db, botId);
-    if (!bot) throw httpErr(404, `Bot not found: ${botId}`);
+    if (!bot) throw httpError(404, `Bot not found: ${botId}`);
     if (bot.killed) {
-      throw httpErr(409, `Bot '${botId}' is halted by kill switch; revive it first.`);
+      throw httpError(409, `Bot '${botId}' is halted by kill switch; revive it first.`);
     }
     if (String(opts.triggerType || "").startsWith("gateway:") && !bot.enabled) {
-      throw httpErr(409, `Bot '${botId}' is disabled for external gateway ingress.`);
+      throw httpError(409, `Bot '${botId}' is disabled for external gateway ingress.`);
     }
     if (this._inFlight.has(botId)) {
-      throw httpErr(409, `Bot '${botId}' already has an active run in progress.`);
+      throw httpError(409, `Bot '${botId}' already has an active run in progress.`);
     }
 
     const dryRun = Boolean(opts.dryRun);
@@ -155,12 +196,23 @@ export class BotScheduler {
 
     if (!dryRun && curErrs >= errLimit) {
       this._insertRun(runId, botId, opts.triggerType || "manual", 0, "budget_halted", "", nowIso, nowIso, "연속 오류 서킷 브레이커 작동", "", "Budget circuit breaker open");
-      throw httpErr(429, `Circuit breaker open for ${botId} (${curErrs} consecutive errors). Reset/revive bot first.`);
+      throw httpError(429, `Circuit breaker open for ${botId} (${curErrs} consecutive errors). Reset/revive bot first.`);
     }
     if ((ledger?.cli_runs || 0) >= dailyCap) {
       this._insertRun(runId, botId, opts.triggerType || "manual", dryRun ? 1 : 0, "budget_halted", "", nowIso, nowIso, "일일 호출 상한 도달", "", "Daily CLI run cap reached");
-      throw httpErr(429, `Daily run cap (${dailyCap}) reached for ${botId}.`);
+      throw httpError(429, `Daily run cap (${dailyCap}) reached for ${botId}.`);
     }
+
+    const runPromise = this._executeRunBot(bot, botId, runId, nowIso, day, dryRun, opts);
+    this._inFlightPromises.add(runPromise);
+    try {
+      return await runPromise;
+    } finally {
+      this._inFlightPromises.delete(runPromise);
+    }
+  }
+
+  async _executeRunBot(bot, botId, runId, nowIso, day, dryRun, opts) {
 
     const continuePlan = opts.continueOnApprove || bot.config?.continueOnApprove || null;
     this._inFlight.add(botId);
@@ -403,6 +455,18 @@ export class BotScheduler {
       return { ...this.getRun(runId), previewActions: this._redactObj(closed?.previewActions || []) };
     } catch (err) {
       if (sessionToken) this.broker.closeRunSession(sessionToken);
+      const isShutdownAbort = Boolean(this._stopping && abortController.signal.aborted);
+      if (isShutdownAbort) {
+        try {
+          this.db
+            .prepare(`UPDATE runs SET status = 'interrupted', finished_at = ?, error = ? WHERE id = ?`)
+            .run(new Date().toISOString(), "Interrupted by server shutdown", runId);
+          recordAudit(this.db, `bot:${botId}`, "RUN_INTERRUPTED_ON_SHUTDOWN", runId, {});
+        } catch {
+          // ignore if DB closed concurrently during forced shutdown
+        }
+        throw err;
+      }
       if (!dryRun) this._incrementLedger(botId, day, false, true);
       const safeErr = this._redactText(err.message || String(err));
       this.db
@@ -489,9 +553,9 @@ export class BotScheduler {
    */
   setBotState(botId, opts = {}) {
     const bot = getBot(this.db, botId);
-    if (!bot) throw httpErr(404, `Bot not found: ${botId}`);
+    if (!bot) throw httpError(404, `Bot not found: ${botId}`);
     if (bot.killed && opts.killed !== false && opts.enabled === true) {
-      throw httpErr(409, `Bot '${botId}' is halted by kill switch; revive explicitly first.`);
+      throw httpError(409, `Bot '${botId}' is halted by kill switch; revive explicitly first.`);
     }
     const enabled = opts.enabled !== undefined ? (opts.enabled ? 1 : 0) : bot.enabled ? 1 : 0;
     const killed = opts.killed !== undefined ? (opts.killed ? 1 : 0) : bot.killed ? 1 : 0;
@@ -582,26 +646,29 @@ export class BotScheduler {
    * @param {string} [actor]
    */
   reviveAllBots(actor = "human") {
-    const killedRows = this.db
-      .prepare(`SELECT id, was_enabled_before_kill FROM bots WHERE killed = 1 AND killed_by = 'global'`)
-      .all();
-    const nowIso = new Date().toISOString();
-    const day = localDayKey();
-    let revivedBots = 0;
-    let reenabledBots = 0;
-    const updStmt = this.db.prepare(
-      `UPDATE bots SET killed = 0, killed_by = '', enabled = ?, was_enabled_before_kill = 0, consecutive_errors = 0, updated_at = ? WHERE id = ? AND killed = 1 AND killed_by = 'global'`,
-    );
-    for (const row of killedRows) {
-      const nextEnabled = row.was_enabled_before_kill ? 1 : 0;
-      const res = updStmt.run(nextEnabled, nowIso, row.id);
-      if (res.changes > 0) {
-        revivedBots += 1;
-        if (nextEnabled) reenabledBots += 1;
-        this._resetConsecutiveErrors(row.id, day);
+    const { revivedBots, reenabledBots } = runInTx(this.db, () => {
+      const killedRows = this.db
+        .prepare(`SELECT id, was_enabled_before_kill FROM bots WHERE killed = 1 AND killed_by = 'global'`)
+        .all();
+      const nowIso = new Date().toISOString();
+      const day = localDayKey();
+      let revived = 0;
+      let reenabled = 0;
+      const updStmt = this.db.prepare(
+        `UPDATE bots SET killed = 0, killed_by = '', enabled = ?, was_enabled_before_kill = 0, consecutive_errors = 0, updated_at = ? WHERE id = ? AND killed = 1 AND killed_by = 'global'`,
+      );
+      for (const row of killedRows) {
+        const nextEnabled = row.was_enabled_before_kill ? 1 : 0;
+        const res = updStmt.run(nextEnabled, nowIso, row.id);
+        if (res.changes > 0) {
+          revived += 1;
+          if (nextEnabled) reenabled += 1;
+          this._resetConsecutiveErrors(row.id, day);
+        }
       }
-    }
-    recordAudit(this.db, actor, "GLOBAL_KILL_RELEASED", "all", { revivedBots, reenabledBots });
+      recordAudit(this.db, actor, "GLOBAL_KILL_RELEASED", "all", { revivedBots: revived, reenabledBots: reenabled });
+      return { revivedBots: revived, reenabledBots: reenabled };
+    });
     this.onEvent("kernel.revived_all", { revivedBots, reenabledBots, actor });
     return { revivedBots, reenabledBots };
   }
@@ -674,36 +741,34 @@ export class BotScheduler {
   }
 
   _incrementLedger(botId, day, addRun, addError) {
-    this.db
-      .prepare(
-        `INSERT INTO budget_ledger (bot_id, day, cli_runs, tool_calls, consecutive_errors)
-         VALUES (?, ?, ?, 0, ?)
-         ON CONFLICT(bot_id, day) DO UPDATE SET
-           cli_runs = cli_runs + ?,
-           consecutive_errors = CASE WHEN ? > 0 THEN consecutive_errors + 1 ELSE consecutive_errors END`,
-      )
-      .run(botId, day, addRun ? 1 : 0, addError ? 1 : 0, addRun ? 1 : 0, addError ? 1 : 0);
-    if (addError) {
-      this.db.prepare(`UPDATE bots SET consecutive_errors = consecutive_errors + 1 WHERE id = ?`).run(botId);
-    }
+    runInTx(this.db, () => {
+      this.db
+        .prepare(
+          `INSERT INTO budget_ledger (bot_id, day, cli_runs, tool_calls, consecutive_errors)
+           VALUES (?, ?, ?, 0, ?)
+           ON CONFLICT(bot_id, day) DO UPDATE SET
+             cli_runs = cli_runs + ?,
+             consecutive_errors = CASE WHEN ? > 0 THEN consecutive_errors + 1 ELSE consecutive_errors END`,
+        )
+        .run(botId, day, addRun ? 1 : 0, addError ? 1 : 0, addRun ? 1 : 0, addError ? 1 : 0);
+      if (addError) {
+        this.db.prepare(`UPDATE bots SET consecutive_errors = consecutive_errors + 1 WHERE id = ?`).run(botId);
+      }
+    });
   }
 
   _resetConsecutiveErrors(botId, day) {
-    this.db
-      .prepare(
-        `INSERT INTO budget_ledger (bot_id, day, cli_runs, tool_calls, consecutive_errors)
-         VALUES (?, ?, 0, 0, 0)
-         ON CONFLICT(bot_id, day) DO UPDATE SET consecutive_errors = 0`,
-      )
-      .run(botId, day);
-    this.db.prepare(`UPDATE bots SET consecutive_errors = 0 WHERE id = ?`).run(botId);
+    runInTx(this.db, () => {
+      this.db
+        .prepare(
+          `INSERT INTO budget_ledger (bot_id, day, cli_runs, tool_calls, consecutive_errors)
+           VALUES (?, ?, 0, 0, 0)
+           ON CONFLICT(bot_id, day) DO UPDATE SET consecutive_errors = 0`,
+        )
+        .run(botId, day);
+      this.db.prepare(`UPDATE bots SET consecutive_errors = 0 WHERE id = ?`).run(botId);
+    });
   }
-}
-
-function httpErr(statusCode, message) {
-  const err = new Error(message);
-  err.statusCode = statusCode;
-  return err;
 }
 
 function runFilterScript(cmdPath, args, cfg, signal, bot = null) {
@@ -753,14 +818,6 @@ function buildCliPrompt({ bot, filterOut, contextBrief, dryRun, userInstruction 
   ]
     .filter(Boolean)
     .join("\n\n");
-}
-
-function safeParseJson(raw, fallback) {
-  try {
-    return raw ? JSON.parse(raw) : fallback;
-  } catch {
-    return fallback;
-  }
 }
 
 function extractSummaryText(stdout) {

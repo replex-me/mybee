@@ -1,9 +1,9 @@
 import { normalizeSingleEmail } from "./capabilities/mail.mjs";
 import { MML_DIRECTIVE_RE } from "./capabilities/mail-drivers.mjs";
+import { normalizeKey } from "./shared.mjs";
 
 const EMAIL_FIND_RE = /[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Z0-9-]+(?:\.[A-Z0-9-]+)+/gi;
 const URL_FIND_RE = /https?:\/\/[^\s"'<>]+/gi;
-const CTRL_BIDI_RE = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g;
 
 /**
  * Analyze concrete risk factors before evaluating policy or presenting an L2 approval ticket.
@@ -242,5 +242,5 @@ function extractRecipientsAndUrls(targetStrings) {
 }
 
 function normalizeForMatch(s) {
-  return String(s || "").normalize("NFKC").replace(CTRL_BIDI_RE, "").toLowerCase();
+  return normalizeKey(s);
 }

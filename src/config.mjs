@@ -2,8 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-
-const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
+import { isLoopbackHost, LOOPBACK_HOSTS } from "./shared.mjs";
 
 /**
  * Load configuration from environment variables and defaults with strict loopback, auth, and token isolation invariants.
@@ -124,13 +123,10 @@ export function loadConfig(env = process.env) {
     "",
     "MYBEE_HERMES_LOCAL_ENDPOINT",
   );
-  if (hermesLocalEndpoint && !hermesAllowApiBilling) {
-    const epHost = new URL(hermesLocalEndpoint).hostname.replace(/^\[|\]$/g, "").toLowerCase();
-    if (!LOOPBACK_HOSTS.has(epHost)) {
-      throw new Error(
-        `Refusing non-loopback MYBEE_HERMES_LOCAL_ENDPOINT (${hermesLocalEndpoint}) when MYBEE_HERMES_ALLOW_API is disabled.`,
-      );
-    }
+  if (hermesLocalEndpoint && !hermesAllowApiBilling && !isLoopbackHost(new URL(hermesLocalEndpoint).hostname)) {
+    throw new Error(
+      `Refusing non-loopback MYBEE_HERMES_LOCAL_ENDPOINT (${hermesLocalEndpoint}) when MYBEE_HERMES_ALLOW_API is disabled.`,
+    );
   }
 
   const gatewayToken = (envPick(env, "GATEWAY_WEBHOOK_TOKEN") || "").trim();
@@ -343,8 +339,7 @@ function validateOptionalServiceUrl(raw, token, label) {
   if (u.protocol !== "https:" && u.protocol !== "http:") {
     throw new Error(`Unsupported protocol in ${label}: ${u.protocol}`);
   }
-  const bare = u.hostname.replace(/^\[|\]$/g, "").toLowerCase();
-  if (token && u.protocol !== "https:" && !LOOPBACK_HOSTS.has(bare)) {
+  if (token && u.protocol !== "https:" && !isLoopbackHost(u.hostname)) {
     throw new Error(`Remote authenticated ${label} must use https:// (got ${raw})`);
   }
   return u.toString();

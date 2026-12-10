@@ -1,3 +1,5 @@
+import { isLoopbackHost } from "./shared.mjs";
+
 /**
  * Lightweight calm push notifier (`ntfy` JSON or UTF-8 RFC 2047 header webhook).
  * Encodes non-ASCII titles safely so Node fetch never throws ByteString header errors.
@@ -9,9 +11,7 @@ export async function sendL2PushNotification(cfg, ticket) {
     if (u.protocol !== "https:" && u.protocol !== "http:") {
       return { sent: false, skipped: "Invalid ntfy scheme" };
     }
-    const bareHost = u.hostname.replace(/^\[|\]$/g, "").toLowerCase();
-    const isLoopback = bareHost === "127.0.0.1" || bareHost === "localhost" || bareHost === "::1";
-    if (cfg.ntfyToken && u.protocol !== "https:" && !isLoopback) {
+    if (cfg.ntfyToken && u.protocol !== "https:" && !isLoopbackHost(u.hostname)) {
       return { sent: false, error: "Authenticated remote ntfy URL must use https://" };
     }
 

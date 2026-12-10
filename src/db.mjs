@@ -311,6 +311,38 @@ function ensureColumn(db, table, colName, colDef) {
   }
 }
 
+const _txDepth = new WeakMap();
+
+/**
+ * Execute synchronous SQLite statements atomically using `BEGIN IMMEDIATE` at top-level
+ * and `SAVEPOINT` for nested calls.
+ * @template T
+ * @param {DatabaseSync} db
+ * @param {() => T} fn
+ * @returns {T}
+ */
+export function runInTx(db, fn) {
+  const depth = _txDepth.get(db) || 0;
+  const sp = depth > 0 ? `mybee_sp_${depth}` : null;
+  db.exec(sp ? `SAVEPOINT ${sp}` : "BEGIN IMMEDIATE");
+  _txDepth.set(db, depth + 1);
+  try {
+    const out = fn();
+    db.exec(sp ? `RELEASE SAVEPOINT ${sp}` : "COMMIT");
+    return out;
+  } catch (err) {
+    try {
+      db.exec(sp ? `ROLLBACK TO SAVEPOINT ${sp}; RELEASE SAVEPOINT ${sp}` : "ROLLBACK");
+    } catch {
+      // ignore rollback errors
+    }
+    throw err;
+  } finally {
+    if (depth === 0) _txDepth.delete(db);
+    else _txDepth.set(db, depth);
+  }
+}
+
 const _auditRedactors = new WeakMap();
 
 /**

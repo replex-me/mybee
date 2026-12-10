@@ -1,12 +1,11 @@
 import crypto from "node:crypto";
 import { getBot } from "./bot-loader.mjs";
 import { canonicalJson, localDayKey, sha256Hex, timingSafeEqualStr } from "./config.mjs";
-import { recordAudit } from "./db.mjs";
+import { recordAudit, runInTx } from "./db.mjs";
 import { evaluatePolicy, inferSuggestedCondition, normalizePromoteHours, promoteTrustRule, validatePromoteSpec } from "./policy.mjs";
 import { analyzeRiskSignals } from "./risk.mjs";
+import { CTRL_BIDI_RE, dispatchMcpCommon, extractBearerToken, httpError, safeParseJson } from "./shared.mjs";
 import { validateCapabilityInput } from "./capabilities/index.mjs";
-
-const CTRL_BIDI_RE = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g;
 
 /**
  * Capability Broker & Deterministic Approval Executor.
@@ -42,6 +41,24 @@ export class CapabilityBroker {
     this.activeSessions = new Map();
     /** @type {Map<string, NodeJS.Timeout>} */
     this.countdownTimers = new Map();
+    /** @type {Set<Promise<unknown>>} */
+    this._inFlightExecutions = new Set();
+  }
+
+  /**
+   * Wait briefly for any active L2 ticket executions or post-exec continuations during shutdown.
+   * @param {number} [timeoutMs]
+   */
+  async waitForIdle(timeoutMs = 2000) {
+    if (this._inFlightExecutions.size === 0) return;
+    let timer = null;
+    await Promise.race([
+      Promise.allSettled([...this._inFlightExecutions]),
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+        if (typeof timer.unref === "function") timer.unref();
+      }),
+    ]).finally(() => clearTimeout(timer));
   }
 
   /**
@@ -146,51 +163,71 @@ export class CapabilityBroker {
   recoverPendingState() {
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
+    const timersToSchedule = [];
 
-    // 1. Interrupted mid-flight L2 executions must NOT be blindly re-executed
-    const inflight = this.db.prepare(`SELECT id, run_id, bot_id, capability FROM action_tickets WHERE status = 'executing'`).all();
-    for (const t of inflight) {
-      this.db
-        .prepare(`UPDATE action_tickets SET status = 'outcome_unknown', execution_result_json = ? WHERE id = ? AND status = 'executing'`)
-        .run(JSON.stringify({ error: "Server restarted while action was executing; verify state manually." }), t.id);
-      this.db
-        .prepare(`UPDATE runs SET status = 'failed', finished_at = ?, error = 'Execution interrupted by restart' WHERE id = ? AND status IN ('running', 'waiting_approval')`)
-        .run(nowIso, t.run_id);
-      recordAudit(this.db, "system", "EXECUTION_INTERRUPTED_ON_CRASH", t.id, { capability: t.capability });
-    }
-
-    // 2. Active countdown timers: resume if future deadline remains, else return safely to pending
-    const countdowns = this.db
-      .prepare(`SELECT id, countdown_until, decided_by, pending_promote_json, pending_promote_hours, pending_note FROM action_tickets WHERE status = 'countdown'`)
-      .all();
-    for (const c of countdowns) {
-      const targetMs = c.countdown_until ? new Date(c.countdown_until).getTime() : 0;
-      const remaining = targetMs - nowMs;
-      if (Number.isFinite(remaining) && remaining > 0) {
-        const promoteCondition = c.pending_promote_json ? safeParseJson(c.pending_promote_json, undefined) : undefined;
-        const promoteHours = Number.isInteger(c.pending_promote_hours) ? c.pending_promote_hours : undefined;
-        const timer = setTimeout(() => {
-          this.countdownTimers.delete(c.id);
-          this.finalizeTicketExecution(c.id, {
-            promoteCondition,
-            promoteHours,
-            note: c.pending_note || "",
-            actor: c.decided_by || "human",
-          }).catch(() => {});
-        }, remaining);
-        this.countdownTimers.set(c.id, timer);
-      } else {
+    runInTx(this.db, () => {
+      // 1. Interrupted mid-flight L2 executions must NOT be blindly re-executed
+      const inflight = this.db.prepare(`SELECT id, run_id, bot_id, capability FROM action_tickets WHERE status = 'executing'`).all();
+      for (const t of inflight) {
         this.db
-          .prepare(`UPDATE action_tickets SET status = 'pending', countdown_until = NULL, pending_promote_json = NULL, pending_promote_hours = NULL, pending_note = '' WHERE id = ? AND status = 'countdown'`)
-          .run(c.id);
-        recordAudit(this.db, "system", "COUNTDOWN_INTERRUPTED_REQUEUED", c.id, {});
+          .prepare(`UPDATE action_tickets SET status = 'outcome_unknown', execution_result_json = ? WHERE id = ? AND status = 'executing'`)
+          .run(JSON.stringify({ error: "Server restarted while action was executing; verify state manually." }), t.id);
+        this.db
+          .prepare(`UPDATE runs SET status = 'failed', finished_at = ?, error = 'Execution interrupted by restart' WHERE id = ? AND status IN ('running', 'waiting_approval')`)
+          .run(nowIso, t.run_id);
+        recordAudit(this.db, "system", "EXECUTION_INTERRUPTED_ON_CRASH", t.id, { capability: t.capability });
       }
-    }
 
-    // 3. Orphaned 'running' runs from crashed daemon
-    this.db
-      .prepare(`UPDATE runs SET status = 'failed', finished_at = ?, error = 'Interrupted by server restart' WHERE status = 'running'`)
-      .run(nowIso);
+      // 2. Active countdown timers: resume if future deadline remains, else return safely to pending
+      const countdowns = this.db
+        .prepare(`SELECT id, version, countdown_until, decided_by, pending_promote_json, pending_promote_hours, pending_note FROM action_tickets WHERE status = 'countdown'`)
+        .all();
+      for (const c of countdowns) {
+        const targetMs = c.countdown_until ? new Date(c.countdown_until).getTime() : 0;
+        const remaining = targetMs - nowMs;
+        if (Number.isFinite(remaining) && remaining > 0) {
+          timersToSchedule.push({ c, remaining });
+        } else {
+          this.db
+            .prepare(`UPDATE action_tickets SET status = 'pending', countdown_until = NULL, pending_promote_json = NULL, pending_promote_hours = NULL, pending_note = '', version = version + 1 WHERE id = ? AND status = 'countdown'`)
+            .run(c.id);
+          recordAudit(this.db, "system", "COUNTDOWN_INTERRUPTED_REQUEUED", c.id, {});
+        }
+      }
+
+      // 3. Orphaned 'running' runs from crashed daemon
+      this.db
+        .prepare(`UPDATE runs SET status = 'failed', finished_at = ?, error = 'Interrupted by server restart' WHERE status = 'running'`)
+        .run(nowIso);
+
+      // 4. Interrupted mid-flight L1 undo transitions stuck in 'reverting': mark unknown to prevent double-undo
+      const stuckUndos = this.db
+        .prepare(`SELECT id, capability FROM undo_log WHERE reverted_at = 'reverting'`)
+        .all();
+      for (const u of stuckUndos) {
+        this.db
+          .prepare(`UPDATE undo_log SET reverted_at = 'revert_unknown', revert_result = ? WHERE id = ? AND reverted_at = 'reverting'`)
+          .run("Server restarted during undo; verify state manually.", u.id);
+        recordAudit(this.db, "system", "UNDO_INTERRUPTED_ON_CRASH", u.id, { capability: u.capability });
+      }
+    });
+
+    for (const { c, remaining } of timersToSchedule) {
+      const promoteCondition = c.pending_promote_json ? safeParseJson(c.pending_promote_json, undefined) : undefined;
+      const promoteHours = Number.isInteger(c.pending_promote_hours) ? c.pending_promote_hours : undefined;
+      const timer = setTimeout(() => {
+        this.countdownTimers.delete(c.id);
+        this.finalizeTicketExecution(c.id, {
+          promoteCondition,
+          promoteHours,
+          note: c.pending_note || "",
+          actor: c.decided_by || "human",
+          expectedStatus: "countdown",
+          expectedVersion: c.version,
+        }).catch(() => {});
+      }, remaining);
+      this.countdownTimers.set(c.id, timer);
+    }
   }
 
   /**
@@ -211,8 +248,7 @@ export class CapabilityBroker {
    * @param {string} authHeader
    */
   authenticateRunToken(authHeader) {
-    if (!authHeader || !authHeader.startsWith("Bearer ")) return null;
-    const supplied = authHeader.slice(7).trim();
+    const supplied = extractBearerToken(authHeader);
     if (!supplied) return null;
     const digest = sha256Hex(supplied);
     const sess = this.activeSessions.get(digest);
@@ -230,32 +266,9 @@ export class CapabilityBroker {
    * @returns {Promise<object | null>}
    */
   async handleMcpRequest(sess, rpc) {
-    if (Array.isArray(rpc)) {
-      return { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Batch requests are not supported." } };
-    }
-    if (!rpc || typeof rpc !== "object") {
-      return { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid JSON-RPC request." } };
-    }
-    const isNotification = !Object.hasOwn(rpc, "id") || rpc.id === undefined;
-    const { id = null, method, params = {} } = rpc;
-
-    if (method === "initialize") {
-      return {
-        jsonrpc: "2.0",
-        id,
-        result: {
-          protocolVersion: "2024-11-05",
-          capabilities: { tools: {} },
-          serverInfo: { name: "mybee-broker", version: "0.1.0" },
-        },
-      };
-    }
-    if (method === "notifications/initialized" || method === "ping") {
-      return isNotification ? null : { jsonrpc: "2.0", id, result: {} };
-    }
-    if (isNotification) {
-      return null;
-    }
+    const common = dispatchMcpCommon(rpc, { name: "mybee-broker", version: "0.2.0" });
+    if (common.handled) return common.response;
+    const { id, method, params } = common;
     if (method === "tools/list") {
       const capLevels = sess.bot.config?.capabilityLevels || {};
       const allowedCaps = Object.keys(capLevels);
@@ -386,21 +399,24 @@ export class CapabilityBroker {
         return { status: "DRY_RUN_PENDING_APPROVAL", preview };
       }
 
-      const ticket = this._createTicket({
-        runId: sess.runId,
-        botId: sess.bot.id,
-        capability: capName,
-        title: cap.title,
-        summary: buildTicketSummary(cap, input),
-        rawPayload: input,
-        riskSignals,
-        evidenceRefs: sess.taintedSources.slice(-4),
-        recalledMemories: sess.recalledMemories,
+      const ticket = runInTx(this.db, () => {
+        const created = this._createTicket({
+          runId: sess.runId,
+          botId: sess.bot.id,
+          capability: capName,
+          title: cap.title,
+          summary: buildTicketSummary(cap, input),
+          rawPayload: input,
+          riskSignals,
+          evidenceRefs: sess.taintedSources.slice(-4),
+          recalledMemories: sess.recalledMemories,
+        });
+        this._recordStep(stepId, sess.runId, seq, capName, "L2", "waiting_approval", input, { ticketId: created.id }, false, now);
+        this.db.prepare(`UPDATE runs SET status = 'waiting_approval' WHERE id = ?`).run(sess.runId);
+        recordAudit(this.db, `bot:${sess.bot.id}`, "L2_TICKET_CREATED", created.id, { capability: capName });
+        return created;
       });
       sess.halted = true;
-      this._recordStep(stepId, sess.runId, seq, capName, "L2", "waiting_approval", input, { ticketId: ticket.id }, false, now);
-      this.db.prepare(`UPDATE runs SET status = 'waiting_approval' WHERE id = ?`).run(sess.runId);
-      recordAudit(this.db, `bot:${sess.bot.id}`, "L2_TICKET_CREATED", ticket.id, { capability: capName });
       this.onEvent("ticket.created", ticket);
       Promise.resolve(this.onNotifyL2(ticket))
         .then((nRes) => {
@@ -480,31 +496,31 @@ export class CapabilityBroker {
    */
   async approveTicket(ticketId, opts = {}) {
     const row = this.db.prepare(`SELECT * FROM action_tickets WHERE id = ?`).get(ticketId);
-    if (!row) throw httpErr(404, `Ticket not found: ${ticketId}`);
+    if (!row) throw httpError(404, `Ticket not found: ${ticketId}`);
     if (row.status !== "pending") {
-      throw httpErr(409, `Ticket ${ticketId} cannot be approved from status '${row.status}'`);
+      throw httpError(409, `Ticket ${ticketId} cannot be approved from status '${row.status}'`);
     }
     if (opts.expectedVersion !== undefined && row.version !== Number(opts.expectedVersion)) {
-      throw httpErr(409, "Ticket was modified concurrently; refresh before approving.");
+      throw httpError(409, "Ticket was modified concurrently; refresh before approving.");
     }
     const botLive = this.db.prepare(`SELECT killed FROM bots WHERE id = ?`).get(row.bot_id);
     if (botLive?.killed) {
-      throw httpErr(409, `Bot '${row.bot_id}' is halted by kill switch; revive bot before approving.`);
+      throw httpError(409, `Bot '${row.bot_id}' is halted by kill switch; revive bot before approving.`);
     }
 
     const cap = this.registry.get(row.capability);
     if (!cap || cap.defaultLevel === "L3" || cap.hardLocked) {
-      throw httpErr(403, `Capability not permitted: ${row.capability}`);
+      throw httpError(403, `Capability not permitted: ${row.capability}`);
     }
     const botNowPre = getBot(this.db, row.bot_id);
     const botLevelPre = botNowPre?.config?.capabilityLevels?.[row.capability];
     if (!botLevelPre || botLevelPre === "L3") {
-      throw httpErr(403, `Capability '${row.capability}' is blocked (L3/unlisted) for bot '${row.bot_id}'.`);
+      throw httpError(403, `Capability '${row.capability}' is blocked (L3/unlisted) for bot '${row.bot_id}'.`);
     }
 
     const rawPayload = JSON.parse(row.raw_payload_json);
     if (row.payload_hash && sha256Hex(canonicalJson(rawPayload)) !== row.payload_hash) {
-      throw httpErr(409, "Ticket payload integrity verification failed.");
+      throw httpError(409, "Ticket payload integrity verification failed.");
     }
 
     const candidatePayload = opts.editedPayload && typeof opts.editedPayload === "object"
@@ -530,7 +546,7 @@ export class CapabilityBroker {
     if (opts.delayMs !== undefined) {
       const n = Number(opts.delayMs);
       if (!Number.isFinite(n) || n < 0 || n > 60000) {
-        throw httpErr(400, `Invalid delayMs (must be 0..60000): ${opts.delayMs}`);
+        throw httpError(400, `Invalid delayMs (must be 0..60000): ${opts.delayMs}`);
       }
       delayMs = Math.floor(n);
     }
@@ -571,7 +587,7 @@ export class CapabilityBroker {
           ticketId,
           row.version,
         );
-      if (upd.changes === 0) throw httpErr(409, "Concurrent state update prevented approval countdown.");
+      if (upd.changes === 0) throw httpError(409, "Concurrent state update prevented approval countdown.");
 
       const timer = setTimeout(() => {
         this.countdownTimers.delete(ticketId);
@@ -580,6 +596,8 @@ export class CapabilityBroker {
           promoteHours: promoteHours ?? undefined,
           note: opts.note,
           actor,
+          expectedStatus: "countdown",
+          expectedVersion: row.version + 1,
         }).catch(() => {});
       }, delayMs);
       this.countdownTimers.set(ticketId, timer);
@@ -590,15 +608,24 @@ export class CapabilityBroker {
     }
 
     if (opts.editedPayload) {
-      this.db
-        .prepare(`UPDATE action_tickets SET edited_payload_json = ?, risk_signals_json = ?, decided_by = ?, version = version + 1 WHERE id = ? AND status = 'pending'`)
-        .run(JSON.stringify(validatedPayload), updatedRiskJson, actor, ticketId);
+      const updEdit = this.db
+        .prepare(
+          `UPDATE action_tickets
+           SET edited_payload_json = ?, risk_signals_json = ?, decided_by = ?, version = version + 1
+           WHERE id = ? AND status = 'pending' AND version = ?`,
+        )
+        .run(JSON.stringify(validatedPayload), updatedRiskJson, actor, ticketId, row.version);
+      if (updEdit.changes === 0) {
+        throw httpError(409, "Concurrent state update prevented approval.");
+      }
     }
     return this.finalizeTicketExecution(ticketId, {
       promoteCondition: opts.promoteCondition,
       promoteHours: promoteHours ?? undefined,
       note: opts.note,
       actor,
+      expectedStatus: "pending",
+      expectedVersion: opts.editedPayload ? row.version + 1 : row.version,
     });
   }
 
@@ -613,7 +640,7 @@ export class CapabilityBroker {
       this.countdownTimers.delete(ticketId);
     }
     const row = this.db.prepare(`SELECT status FROM action_tickets WHERE id = ?`).get(ticketId);
-    if (!row) throw httpErr(404, `Ticket not found: ${ticketId}`);
+    if (!row) throw httpError(404, `Ticket not found: ${ticketId}`);
     const upd = this.db
       .prepare(
         `UPDATE action_tickets
@@ -622,7 +649,7 @@ export class CapabilityBroker {
       )
       .run(ticketId);
     if (upd.changes === 0) {
-      throw httpErr(409, `Ticket ${ticketId} is not currently in countdown (status=${row.status}).`);
+      throw httpError(409, `Ticket ${ticketId} is not currently in countdown (status=${row.status}).`);
     }
     const updated = this.getTicket(ticketId);
     recordAudit(this.db, "human", "L2_COUNTDOWN_CANCELLED", ticketId, {});
@@ -633,26 +660,51 @@ export class CapabilityBroker {
   /**
    * Atomically claim (`countdown|pending` -> `executing`) and run approved payload deterministically.
    * @param {string} ticketId
-   * @param {{ promoteCondition?: object, promoteHours?: number, note?: string, actor?: string }} [opts]
+   * @param {{ promoteCondition?: object, promoteHours?: number, note?: string, actor?: string, expectedStatus?: string, expectedVersion?: number }} [opts]
    */
   async finalizeTicketExecution(ticketId, opts = {}) {
+    const execPromise = this._finalizeTicketExecutionInner(ticketId, opts);
+    this._inFlightExecutions.add(execPromise);
+    try {
+      return await execPromise;
+    } finally {
+      this._inFlightExecutions.delete(execPromise);
+    }
+  }
+
+  async _finalizeTicketExecutionInner(ticketId, opts = {}) {
     const preRow = this.db.prepare(`SELECT bot_id, pending_promote_json, pending_promote_hours, pending_note FROM action_tickets WHERE id = ?`).get(ticketId);
-    if (!preRow) throw httpErr(404, `Ticket not found: ${ticketId}`);
+    if (!preRow) throw httpError(404, `Ticket not found: ${ticketId}`);
     const botLive = this.db.prepare(`SELECT killed FROM bots WHERE id = ?`).get(preRow.bot_id);
     if (botLive?.killed) {
       this.cancelBotTimers(preRow.bot_id);
-      throw httpErr(409, `Execution aborted because bot '${preRow.bot_id}' is killed.`);
+      throw httpError(409, `Execution aborted because bot '${preRow.bot_id}' is killed.`);
     }
 
     const now = new Date().toISOString();
+    const hasExpectedStatus = typeof opts.expectedStatus === "string" && opts.expectedStatus.length > 0;
+    const hasExpectedVersion = Number.isInteger(Number(opts.expectedVersion));
+    const claimParams = [now, opts.actor || "human", ticketId];
+    let claimWhere = `WHERE id = ? AND status IN ('pending', 'countdown')`;
+    if (hasExpectedStatus && hasExpectedVersion) {
+      claimWhere = `WHERE id = ? AND status = ? AND version = ?`;
+      claimParams.push(opts.expectedStatus, Number(opts.expectedVersion));
+    } else if (hasExpectedStatus) {
+      claimWhere = `WHERE id = ? AND status = ?`;
+      claimParams.push(opts.expectedStatus);
+    } else if (hasExpectedVersion) {
+      claimWhere = `WHERE id = ? AND status IN ('pending', 'countdown') AND version = ?`;
+      claimParams.push(Number(opts.expectedVersion));
+    }
+
     const claim = this.db
       .prepare(
         `UPDATE action_tickets
          SET status = 'executing', countdown_until = NULL, pending_promote_json = NULL, pending_promote_hours = NULL, pending_note = '',
              decided_at = ?, decided_by = COALESCE(decided_by, ?), version = version + 1
-         WHERE id = ? AND status IN ('pending', 'countdown')`,
+         ${claimWhere}`,
       )
-      .run(now, opts.actor || "human", ticketId);
+      .run(...claimParams);
 
     if (claim.changes === 0) {
       return this.getTicket(ticketId);
@@ -668,6 +720,7 @@ export class CapabilityBroker {
       this.vault.redactOutput(String(opts.note !== undefined ? opts.note : preRow.pending_note || "")),
     ).slice(0, 500);
 
+    let res;
     try {
       if (row.payload_hash && sha256Hex(canonicalJson(rawPayload)) !== row.payload_hash) {
         throw new Error("Ticket payload hash mismatch; execution refused.");
@@ -678,32 +731,77 @@ export class CapabilityBroker {
       const botNowExec = getBot(this.db, row.bot_id);
       const botLevelExec = botNowExec?.config?.capabilityLevels?.[row.capability];
       if (!botLevelExec || botLevelExec === "L3") {
-        throw httpErr(403, `Capability '${row.capability}' is blocked (L3/unlisted) for bot '${row.bot_id}'.`);
+        throw httpError(403, `Capability '${row.capability}' is blocked (L3/unlisted) for bot '${row.bot_id}'.`);
       }
       const execCtx = this._buildExecCtx(row.run_id, row.bot_id);
-      const res = await cap.execute(finalPayload, execCtx);
-      const safeData = this.vault.redactOutput(res?.data || {});
-      const execOut = { summary: String(this.vault.redactOutput(res?.summary || cap.title)), data: safeData };
-
-      this.db
-        .prepare(`UPDATE action_tickets SET status = 'executed', execution_result_json = ? WHERE id = ?`)
-        .run(JSON.stringify(execOut), ticketId);
-
-      // Update run status
-      const pendingSibling = this.db
-        .prepare(`SELECT COUNT(*) AS cnt FROM action_tickets WHERE run_id = ? AND status IN ('pending', 'countdown', 'executing')`)
-        .get(row.run_id);
-      const runRow = this.db.prepare(`SELECT continue_on_approve_json FROM runs WHERE id = ?`).get(row.run_id);
-      if ((pendingSibling?.cnt || 0) === 0) {
-        const safeExecSummary = String(this.vault.redactOutput(execOut.summary || ""));
+      res = await cap.execute(finalPayload, execCtx);
+    } catch (err) {
+      const safeErr = String(this.vault.redactOutput(err?.message || String(err)));
+      const errOut = { error: safeErr };
+      runInTx(this.db, () => {
         this.db
-          .prepare(`UPDATE runs SET status = 'completed', finished_at = ?, summary = ? WHERE id = ?`)
-          .run(new Date().toISOString(), safeExecSummary, row.run_id);
-      }
+          .prepare(`UPDATE action_tickets SET status = 'failed', execution_result_json = ? WHERE id = ?`)
+          .run(JSON.stringify(errOut), ticketId);
+        this.db
+          .prepare(`UPDATE runs SET status = 'failed', finished_at = ?, error = ? WHERE id = ?`)
+          .run(new Date().toISOString(), errOut.error, row.run_id);
+        recordAudit(this.db, opts.actor || "human", "L2_TICKET_FAILED", ticketId, errOut);
+      });
+      const failed = this.getTicket(ticketId);
+      this.onEvent("ticket.failed", failed);
+      throw safeErr === err?.message ? err : Object.assign(new Error(safeErr), { statusCode: err?.statusCode, code: err?.code });
+    }
 
-      // Record GMA preference feedback if payload was inline-edited & ground usage outcomes
-      const ticketObj = this.getTicket(ticketId);
-      const wasEdited = Boolean(row.edited_payload_json && row.edited_payload_json !== row.raw_payload_json);
+    let runRow;
+    let ticketObj;
+    let execOut;
+    try {
+      const safeData = this.vault.redactOutput(res?.data || {});
+      execOut = { summary: String(this.vault.redactOutput(res?.summary || cap.title)), data: safeData };
+
+      runRow = runInTx(this.db, () => {
+        this.db
+          .prepare(`UPDATE action_tickets SET status = 'executed', execution_result_json = ? WHERE id = ?`)
+          .run(JSON.stringify(execOut), ticketId);
+
+        const pendingSibling = this.db
+          .prepare(`SELECT COUNT(*) AS cnt FROM action_tickets WHERE run_id = ? AND status IN ('pending', 'countdown', 'executing')`)
+          .get(row.run_id);
+        const rRow = this.db.prepare(`SELECT continue_on_approve_json FROM runs WHERE id = ?`).get(row.run_id);
+        if ((pendingSibling?.cnt || 0) === 0) {
+          const safeExecSummary = String(this.vault.redactOutput(execOut.summary || ""));
+          this.db
+            .prepare(`UPDATE runs SET status = 'completed', finished_at = ?, summary = ? WHERE id = ?`)
+            .run(new Date().toISOString(), safeExecSummary, row.run_id);
+        }
+        recordAudit(this.db, opts.actor || "human", "L2_TICKET_EXECUTED", ticketId, { capability: row.capability });
+        return rRow;
+      });
+      ticketObj = this.getTicket(ticketId);
+    } catch (postExecErr) {
+      const safeErr = String(this.vault.redactOutput(postExecErr?.message || String(postExecErr))).slice(0, 240);
+      try {
+        runInTx(this.db, () => {
+          this.db
+            .prepare(`UPDATE action_tickets SET status = 'outcome_unknown', execution_result_json = ? WHERE id = ? AND status = 'executing'`)
+            .run(JSON.stringify({ error: `Executed side-effect succeeded but DB commit failed: ${safeErr}` }), ticketId);
+          this.db
+            .prepare(`UPDATE runs SET status = 'failed', finished_at = ?, error = ? WHERE id = ? AND status IN ('running', 'waiting_approval')`)
+            .run(new Date().toISOString(), safeErr, row.run_id);
+        });
+        try {
+          recordAudit(this.db, opts.actor || "human", "L2_TICKET_OUTCOME_UNKNOWN", ticketId, { error: safeErr });
+        } catch {
+          // audit redaction error must never roll back outcome_unknown state transition
+        }
+      } catch {
+        // best-effort fallback when DB is unavailable
+      }
+      throw postExecErr;
+    }
+
+    const wasEdited = Boolean(row.edited_payload_json && row.edited_payload_json !== row.raw_payload_json);
+    try {
       this.gma.updateRunUsageOutcome(row.run_id, wasEdited ? "edited_approve" : "approved");
       if (wasEdited) {
         this.gma.recordTicketFeedback({
@@ -712,46 +810,38 @@ export class CapabilityBroker {
           reason: noteText,
         });
       }
-
-      // Optional narrow trust promotion (pre-validated in approveTicket; never overwrite 'executed' if post-exec insert fails)
-      if (promoteCond) {
-        try {
-          promoteTrustRule(this.db, {
-            botId: row.bot_id,
-            capability: row.capability,
-            condition: promoteCond,
-            ticketId,
-            capabilityMeta: cap,
-            expiresInHours: promoteHours,
-          });
-        } catch (promErr) {
-          recordAudit(this.db, opts.actor || "human", "POLICY_PROMOTION_FAILED_POST_EXEC", ticketId, {
-            error: String(this.vault.redactOutput(promErr?.message || String(promErr))).slice(0, 240),
-          });
-        }
-      }
-
-      recordAudit(this.db, opts.actor || "human", "L2_TICKET_EXECUTED", ticketId, { capability: row.capability });
-      this.onEvent("ticket.executed", ticketObj);
-
-      if (runRow?.continue_on_approve_json && this.onContinueRun) {
-        Promise.resolve(this.onContinueRun(row.run_id, ticketObj, execOut)).catch(() => {});
-      }
-      return ticketObj;
-    } catch (err) {
-      const safeErr = String(this.vault.redactOutput(err?.message || String(err)));
-      const errOut = { error: safeErr };
-      this.db
-        .prepare(`UPDATE action_tickets SET status = 'failed', execution_result_json = ? WHERE id = ?`)
-        .run(JSON.stringify(errOut), ticketId);
-      this.db
-        .prepare(`UPDATE runs SET status = 'failed', finished_at = ?, error = ? WHERE id = ?`)
-        .run(new Date().toISOString(), errOut.error, row.run_id);
-      recordAudit(this.db, opts.actor || "human", "L2_TICKET_FAILED", ticketId, errOut);
-      const failed = this.getTicket(ticketId);
-      this.onEvent("ticket.failed", failed);
-      throw safeErr === err?.message ? err : Object.assign(new Error(safeErr), { statusCode: err?.statusCode, code: err?.code });
+    } catch (gmaErr) {
+      recordAudit(this.db, opts.actor || "human", "GMA_FEEDBACK_FAILED_POST_EXEC", ticketId, {
+        error: String(this.vault.redactOutput(gmaErr?.message || String(gmaErr))).slice(0, 240),
+      });
     }
+
+    // Optional narrow trust promotion (pre-validated in approveTicket; never overwrite 'executed' if post-exec insert fails)
+    if (promoteCond) {
+      try {
+        promoteTrustRule(this.db, {
+          botId: row.bot_id,
+          capability: row.capability,
+          condition: promoteCond,
+          ticketId,
+          capabilityMeta: cap,
+          expiresInHours: promoteHours,
+        });
+      } catch (promErr) {
+        recordAudit(this.db, opts.actor || "human", "POLICY_PROMOTION_FAILED_POST_EXEC", ticketId, {
+          error: String(this.vault.redactOutput(promErr?.message || String(promErr))).slice(0, 240),
+        });
+      }
+    }
+
+    this.onEvent("ticket.executed", ticketObj);
+
+    if (runRow?.continue_on_approve_json && this.onContinueRun) {
+      const contPromise = Promise.resolve(this.onContinueRun(row.run_id, ticketObj, execOut)).catch(() => {});
+      this._inFlightExecutions.add(contPromise);
+      contPromise.finally(() => this._inFlightExecutions.delete(contPromise));
+    }
+    return ticketObj;
   }
 
   /**
@@ -760,37 +850,49 @@ export class CapabilityBroker {
    * @param {{ reason?: string, actor?: string }} [opts]
    */
   rejectTicket(ticketId, opts = {}) {
+    const now = new Date().toISOString();
+    const safeReason = String(this.vault.redactOutput(String(opts.reason || ""))).slice(0, 1000);
+    const ticket = runInTx(this.db, () => {
+      const existing = this.db.prepare(`SELECT id, status FROM action_tickets WHERE id = ?`).get(ticketId);
+      if (!existing) throw httpError(404, `Ticket not found: ${ticketId}`);
+      const upd = this.db
+        .prepare(
+          `UPDATE action_tickets
+           SET status = 'rejected', decided_at = ?, decided_by = ?, decision_reason = ?, countdown_until = NULL,
+               pending_promote_json = NULL, pending_promote_hours = NULL, pending_note = '', version = version + 1
+           WHERE id = ? AND status IN ('pending', 'countdown')`,
+        )
+        .run(now, opts.actor || "human", safeReason, ticketId);
+      if (upd.changes === 0) {
+        throw httpError(409, `Ticket ${ticketId} is not pending or in countdown (status=${existing.status}).`);
+      }
+      const hydrated = this.getTicket(ticketId);
+      const safeRejectSummary = String(this.vault.redactOutput(`결재 거절됨: ${safeReason || hydrated.title}`));
+      this.db
+        .prepare(`UPDATE runs SET status = 'completed', finished_at = ?, summary = ? WHERE id = ? AND status = 'waiting_approval'`)
+        .run(now, safeRejectSummary, hydrated.runId);
+      return hydrated;
+    });
+
     const timer = this.countdownTimers.get(ticketId);
     if (timer) {
       clearTimeout(timer);
       this.countdownTimers.delete(ticketId);
     }
-    const existing = this.db.prepare(`SELECT id, status FROM action_tickets WHERE id = ?`).get(ticketId);
-    if (!existing) throw httpErr(404, `Ticket not found: ${ticketId}`);
-    const now = new Date().toISOString();
-    const safeReason = String(this.vault.redactOutput(String(opts.reason || ""))).slice(0, 1000);
-    const upd = this.db
-      .prepare(
-        `UPDATE action_tickets
-         SET status = 'rejected', decided_at = ?, decided_by = ?, decision_reason = ?, countdown_until = NULL,
-             pending_promote_json = NULL, pending_promote_hours = NULL, pending_note = '', version = version + 1
-         WHERE id = ? AND status IN ('pending', 'countdown')`,
-      )
-      .run(now, opts.actor || "human", safeReason, ticketId);
-    if (upd.changes === 0) {
-      throw httpErr(409, `Ticket ${ticketId} is not pending or in countdown (status=${existing.status}).`);
+
+    let mem = null;
+    try {
+      this.gma.updateRunUsageOutcome(ticket.runId, "rejected");
+      mem = this.gma.recordTicketFeedback({
+        ticket,
+        outcome: "rejected",
+        reason: safeReason,
+      });
+    } catch (gmaErr) {
+      recordAudit(this.db, opts.actor || "human", "GMA_FEEDBACK_FAILED_POST_REJECT", ticketId, {
+        error: String(this.vault.redactOutput(gmaErr?.message || String(gmaErr))).slice(0, 240),
+      });
     }
-    const ticket = this.getTicket(ticketId);
-    const safeRejectSummary = String(this.vault.redactOutput(`결재 거절됨: ${safeReason || ticket.title}`));
-    this.db
-      .prepare(`UPDATE runs SET status = 'completed', finished_at = ?, summary = ? WHERE id = ? AND status = 'waiting_approval'`)
-      .run(now, safeRejectSummary, ticket.runId);
-    this.gma.updateRunUsageOutcome(ticket.runId, "rejected");
-    const mem = this.gma.recordTicketFeedback({
-      ticket,
-      outcome: "rejected",
-      reason: safeReason,
-    });
     recordAudit(this.db, opts.actor || "human", "L2_TICKET_REJECTED", ticketId, {
       reason: safeReason,
       memoryId: mem?.id || null,
@@ -805,34 +907,50 @@ export class CapabilityBroker {
    */
   async revertUndo(undoId) {
     const existing = this.db.prepare(`SELECT * FROM undo_log WHERE id = ?`).get(undoId);
-    if (!existing) throw httpErr(404, `Undo record not found: ${undoId}`);
+    if (!existing) throw httpError(404, `Undo record not found: ${undoId}`);
 
     const claim = this.db
       .prepare(`UPDATE undo_log SET reverted_at = 'reverting' WHERE id = ? AND reverted_at IS NULL`)
       .run(undoId);
     if (claim.changes === 0) {
-      throw httpErr(409, `Undo ${undoId} was already reverted or is currently reverting.`);
+      throw httpError(409, `Undo ${undoId} was already reverted or is currently reverting.`);
     }
 
     const cap = this.registry.get(existing.capability);
     if (!cap || typeof cap.undo !== "function") {
       this.db.prepare(`UPDATE undo_log SET reverted_at = NULL WHERE id = ? AND reverted_at = 'reverting'`).run(undoId);
-      throw httpErr(400, `Capability '${existing.capability}' does not support automated Undo.`);
+      throw httpError(400, `Capability '${existing.capability}' does not support automated Undo.`);
     }
+    let rawMsg;
     try {
       const beforeState = JSON.parse(existing.before_state_json);
       const afterState = JSON.parse(existing.after_state_json);
       const execCtx = this._buildExecCtx(existing.run_id, existing.bot_id);
-      const rawMsg = await cap.undo(beforeState, afterState, execCtx);
-      const msg = String(this.vault.redactOutput(rawMsg || ""));
-      const now = new Date().toISOString();
-      this.db.prepare(`UPDATE undo_log SET reverted_at = ?, revert_result = ? WHERE id = ?`).run(now, msg, undoId);
-      recordAudit(this.db, "human", "L1_REVERTED", undoId, { capability: existing.capability, message: msg });
-      this.onEvent("undo.reverted", { id: undoId, message: msg, revertedAt: now });
-      return { id: undoId, revertedAt: now, message: msg };
+      rawMsg = await cap.undo(beforeState, afterState, execCtx);
     } catch (err) {
       this.db.prepare(`UPDATE undo_log SET reverted_at = NULL WHERE id = ? AND reverted_at = 'reverting'`).run(undoId);
       throw err;
+    }
+
+    try {
+      const msg = String(this.vault.redactOutput(rawMsg || ""));
+      const now = new Date().toISOString();
+      runInTx(this.db, () => {
+        this.db.prepare(`UPDATE undo_log SET reverted_at = ?, revert_result = ? WHERE id = ?`).run(now, msg, undoId);
+        recordAudit(this.db, "human", "L1_REVERTED", undoId, { capability: existing.capability, message: msg });
+      });
+      this.onEvent("undo.reverted", { id: undoId, message: msg, revertedAt: now });
+      return { id: undoId, revertedAt: now, message: msg };
+    } catch (postUndoErr) {
+      try {
+        const safeErr = String(this.vault.redactOutput(postUndoErr?.message || String(postUndoErr))).slice(0, 240);
+        this.db
+          .prepare(`UPDATE undo_log SET reverted_at = 'revert_unknown', revert_result = ? WHERE id = ? AND reverted_at = 'reverting'`)
+          .run(`Undo succeeded but DB update failed: ${safeErr}`, undoId);
+      } catch {
+        // best-effort fallback
+      }
+      throw postUndoErr;
     }
   }
 
@@ -843,7 +961,36 @@ export class CapabilityBroker {
    */
   getTicket(ticketId) {
     const r = this.db.prepare(`SELECT * FROM action_tickets WHERE id = ?`).get(ticketId);
-    if (!r) return null;
+    return r ? this._hydrateTicketRow(r) : null;
+  }
+
+  /**
+   * Count total pending / countdown / executing tickets in the Inbox.
+   * @returns {number}
+   */
+  countInboxTickets() {
+    return (
+      this.db
+        .prepare(`SELECT COUNT(*) AS cnt FROM action_tickets WHERE status IN ('pending', 'countdown', 'executing')`)
+        .get()?.cnt || 0
+    );
+  }
+
+  /**
+   * List pending / countdown tickets for the Inbox UI without N+1 queries.
+   * @param {{ limit?: number, offset?: number }} [opts]
+   * @returns {Array<object>}
+   */
+  listInboxTickets({ limit = 100, offset = 0 } = {}) {
+    const lim = Math.min(200, Math.max(1, Math.floor(Number(limit) || 100)));
+    const off = Math.max(0, Math.floor(Number(offset) || 0));
+    const rows = this.db
+      .prepare(`SELECT * FROM action_tickets WHERE status IN ('pending', 'countdown', 'executing') ORDER BY created_at DESC LIMIT ? OFFSET ?`)
+      .all(lim, off);
+    return rows.map((r) => this._hydrateTicketRow(r));
+  }
+
+  _hydrateTicketRow(r) {
     const rawPayloadUnredacted = JSON.parse(r.raw_payload_json);
     const rawPayload = this.vault.redactOutput(rawPayloadUnredacted);
     const editedPayload = r.edited_payload_json ? this.vault.redactOutput(JSON.parse(r.edited_payload_json)) : null;
@@ -871,17 +1018,6 @@ export class CapabilityBroker {
       executionResult,
       createdAt: r.created_at,
     };
-  }
-
-  /**
-   * List pending / countdown tickets for the Inbox UI.
-   * @returns {Array<object>}
-   */
-  listInboxTickets() {
-    const rows = this.db
-      .prepare(`SELECT id FROM action_tickets WHERE status IN ('pending', 'countdown', 'executing') ORDER BY created_at DESC LIMIT 100`)
-      .all();
-    return rows.map((r) => this.getTicket(r.id)).filter(Boolean);
   }
 
   /**
@@ -998,18 +1134,4 @@ function buildTicketSummary(capOrName, input) {
     return `미등록 피드 조회 요청: ${clean(input.url)}`;
   }
   return `${capName} 실행`;
-}
-
-function httpErr(statusCode, message) {
-  const err = new Error(message);
-  err.statusCode = statusCode;
-  return err;
-}
-
-function safeParseJson(raw, fallback) {
-  try {
-    return JSON.parse(raw);
-  } catch {
-    return fallback;
-  }
 }

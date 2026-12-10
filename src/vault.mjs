@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { resolveBinary } from "./shared.mjs";
 
 const SECRET_KEY_RE = /^[A-Za-z0-9._:/-]{1,120}$/;
 
@@ -11,21 +12,7 @@ const SECRET_KEY_RE = /^[A-Za-z0-9._:/-]{1,120}$/;
  * @returns {string | null}
  */
 export function resolveAgeBinary(name = "age") {
-  const pathDirs = (process.env.PATH || "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
-    .split(":")
-    .filter(Boolean)
-    .map((d) => path.join(d, name));
-  for (const cand of [`/opt/homebrew/bin/${name}`, `/usr/local/bin/${name}`, `/usr/bin/${name}`, ...pathDirs]) {
-    try {
-      if (cand && fs.existsSync(cand) && fs.statSync(cand).isFile()) {
-        fs.accessSync(cand, fs.constants.X_OK);
-        return cand;
-      }
-    } catch {
-      // continue scanning candidates
-    }
-  }
-  return null;
+  return resolveBinary(name, [`/opt/homebrew/bin/${name}`, `/usr/local/bin/${name}`, `/usr/bin/${name}`]);
 }
 
 function sanitizedVaultEnv() {

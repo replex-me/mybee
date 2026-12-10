@@ -3,10 +3,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { buildSanitizedCliEnv } from "../cli-runner.mjs";
+import { CTRL_BIDI_HEADER_RE, resolveBinary, safeParseJson } from "../shared.mjs";
 
 const DRIVER_CACHE_TTL_MS = 30_000;
 const _driverDetectCache = new Map();
-const CTRL_BIDI_HEADER_RE = /[\r\n\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/;
 export const MML_DIRECTIVE_RE = /<#\/?(?:part|multipart)\b/i;
 
 /**
@@ -88,28 +88,13 @@ export function sanitizeHeaderSingleLine(raw, label = "value") {
  * @returns {string | null}
  */
 export function resolveDriverBin(name, configuredPath = "") {
-  const pathDirs = (process.env.PATH || "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
-    .split(":")
-    .filter(Boolean)
-    .map((d) => path.join(d, name));
-  const candidates = [
+  const extra = [
     ...(configuredPath ? [String(configuredPath).trim()] : []),
     `/opt/homebrew/bin/${name}`,
     `/usr/local/bin/${name}`,
     path.join(os.homedir(), ".local", "bin", name),
-    ...pathDirs,
   ];
-  for (const cand of candidates) {
-    try {
-      if (cand && fs.existsSync(cand) && fs.statSync(cand).isFile()) {
-        fs.accessSync(cand, fs.constants.X_OK);
-        return cand;
-      }
-    } catch {
-      // continue checking
-    }
-  }
-  return null;
+  return resolveBinary(name, extra);
 }
 
 function buildDriverStatus(id, binPath, version, configured) {
@@ -288,11 +273,7 @@ function getBinOrThrow(name, configured, opts = {}) {
 function parseJsonSafe(raw) {
   const txt = String(raw || "").trim();
   if (!txt) return null;
-  try {
-    return JSON.parse(txt);
-  } catch {
-    return { rawText: txt };
-  }
+  return safeParseJson(txt, { rawText: txt });
 }
 
 export async function listUnreadViaGws({ cfg = {}, limit = 10, execFileFn, resolveBinFn } = {}) {

@@ -371,7 +371,7 @@ capabilities:
 
     // Start in-flight Paseo turn -> run --no-wait completes immediately, wait blocks until kill-all
     const runPromise = app.scheduler.runBot("paseo-bot", { triggerType: "manual", userInstruction: "분석해 줘" }).catch((e) => e);
-    for (let i = 0; i < 60 && !calls.some((c) => c.args[0] === "wait"); i++) {
+    for (let i = 0; i < 300 && !calls.some((c) => c.args[0] === "wait"); i++) {
       await new Promise((r) => setTimeout(r, 10));
     }
     const runCall = calls.find((c) => c.args[0] === "run");

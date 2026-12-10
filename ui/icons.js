@@ -6,9 +6,12 @@ const SVG_NS = "http://www.w3.org/2000/svg";
  */
 export function el(tag, attrs = {}, ...children) {
   const node = document.createElement(tag);
+  let hasValue = false;
+  let pendingValue = "";
   for (const [k, v] of Object.entries(attrs || {})) {
     if (k === "value") {
-      node.value = v == null ? "" : String(v);
+      hasValue = true;
+      pendingValue = v == null ? "" : String(v);
       continue;
     }
     if (k === "checked") {
@@ -43,6 +46,9 @@ export function el(tag, attrs = {}, ...children) {
   for (const ch of children.flat(Infinity)) {
     if (ch == null || ch === false) continue;
     node.appendChild(typeof ch === "string" || typeof ch === "number" ? document.createTextNode(String(ch)) : ch);
+  }
+  if (hasValue) {
+    node.value = pendingValue;
   }
   return node;
 }
@@ -216,11 +222,11 @@ export function channelMark(channel, size = 16) {
   );
 }
 
-export function progressSvg(pct, trackClass = "grace-svg-track", fillClass = "grace-svg-fill", height = 6) {
+export function progressSvg(pct, trackClass = "grace-svg-track", fillClass = "grace-svg-fill", height = 6, svgClass = "grace-svg") {
   const clamped = Math.max(0, Math.min(100, Math.round(Number(pct) || 0)));
   return svgEl(
     "svg",
-    { className: "grace-svg", viewBox: `0 0 100 ${height}`, preserveAspectRatio: "none", "aria-hidden": "true" },
+    { className: svgClass, viewBox: `0 0 100 ${height}`, preserveAspectRatio: "none", "aria-hidden": "true" },
     svgEl("rect", { x: 0, y: 0, width: 100, height, className: trackClass }),
     svgEl("rect", { x: 0, y: 0, width: clamped, height, className: fillClass }),
   );

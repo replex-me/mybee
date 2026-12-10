@@ -3,10 +3,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { buildSanitizedCliEnv } from "../cli-runner.mjs";
+import { isLoopbackHost, resolveBinary, spawnBoundedSubprocess } from "../shared.mjs";
 
 const HERMES_CACHE_TTL_MS = 30_000;
 const _hermesDetectCache = new Map();
-const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
 
 /**
  * Clear cached Hermes CLI detection entries (primarily for tests).
@@ -25,8 +25,7 @@ export function isLoopbackEndpoint(urlStr) {
   try {
     const u = new URL(urlStr.trim());
     if (u.protocol !== "http:" && u.protocol !== "https:") return false;
-    const host = u.hostname.replace(/^\[|\]$/g, "").toLowerCase();
-    return LOOPBACK_HOSTS.has(host);
+    return isLoopbackHost(u.hostname);
   } catch {
     return false;
   }
@@ -53,28 +52,13 @@ export function assertHermesBillingGuard(cfg = {}, bot = {}) {
  */
 export function resolveHermesBin(cfg = {}) {
   const configured = cfg?.hermes?.binPath ? String(cfg.hermes.binPath).trim() : "";
-  const pathDirs = (process.env.PATH || "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
-    .split(":")
-    .filter(Boolean)
-    .map((d) => path.join(d, "hermes"));
-  const candidates = [
+  const extra = [
     ...(configured ? [configured] : []),
     path.join(os.homedir(), ".local", "bin", "hermes"),
     "/opt/homebrew/bin/hermes",
     "/usr/local/bin/hermes",
-    ...pathDirs,
   ];
-  for (const cand of candidates) {
-    try {
-      if (cand && fs.existsSync(cand) && fs.statSync(cand).isFile()) {
-        fs.accessSync(cand, fs.constants.X_OK);
-        return cand;
-      }
-    } catch {
-      // continue
-    }
-  }
-  return null;
+  return resolveBinary("hermes", extra);
 }
 
 function buildHermesStatus(binPath, version, cfg) {
@@ -248,23 +232,9 @@ export function createHermesAdapter(opts = {}) {
     }
 
     const hermesHome = fs.mkdtempSync(path.join(os.tmpdir(), "mybee-hermes-"));
-    try {
-      fs.chmodSync(hermesHome, 0o700);
-    } catch {
-      // ignore on non-POSIX
-    }
-
-    const configPath = path.join(hermesHome, "config.yaml");
-    fs.writeFileSync(configPath, buildIsolatedHermesConfigYaml({ brokerUrl, runToken, cfg, bot }), { mode: 0o600 });
-    try {
-      fs.chmodSync(configPath, 0o600);
-    } catch {
-      // ignore on non-POSIX
-    }
-
-    const args = ["chat", "--oneshot", "--quiet", "--format", "stream-json", "-q", String(prompt || "")];
     const safeEnv = buildSanitizedCliEnv(cfg, { HERMES_HOME: hermesHome });
     const provider = String(bot?.config?.runtime?.provider || cliId || (cfg?.hermes?.localEndpoint ? "local" : "hermes"));
+    const args = ["chat", "--oneshot", "--quiet", "--format", "stream-json", "-q", String(prompt || "")];
 
     let localAbort = null;
     if (!activeAborters.has(bot.id)) activeAborters.set(bot.id, new Set());
@@ -274,58 +244,35 @@ export function createHermesAdapter(opts = {}) {
     activeAborters.get(bot.id).add(aborter);
 
     try {
-      const out = await new Promise((resolve, reject) => {
-        if (signal?.aborted) {
-          reject(new Error("Hermes turn aborted before start."));
-          return;
-        }
-        const child = spawnFn(binPath, args, {
-          cwd: hermesHome,
-          env: safeEnv,
-          detached: true,
-          stdio: ["ignore", "pipe", "pipe"],
-        });
-        const outChunks = [];
-        const errChunks = [];
-        let settled = false;
+      try {
+        fs.chmodSync(hermesHome, 0o700);
+      } catch {
+        // ignore on non-POSIX
+      }
 
-        const killProc = () => {
-          if (child?.pid) {
-            try {
-              process.kill(-child.pid, "SIGKILL");
-            } catch {
-              try { child.kill("SIGKILL"); } catch { /* ignore */ }
-            }
-          }
-        };
-        const finish = (err, stdout = "", stderr = "") => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          if (signal) signal.removeEventListener("abort", onAbort);
-          if (err) reject(err);
-          else resolve({ stdout, stderr });
-        };
-        const onAbort = () => {
-          killProc();
-          finish(new Error("Hermes turn cancelled by kill switch."));
-        };
-        localAbort = onAbort;
-        if (signal) signal.addEventListener("abort", onAbort, { once: true });
-        const timer = setTimeout(() => {
-          killProc();
-          finish(new Error(`Hermes turn timed out after ${timeoutMs}ms.`));
-        }, timeoutMs);
+      const configPath = path.join(hermesHome, "config.yaml");
+      fs.writeFileSync(configPath, buildIsolatedHermesConfigYaml({ brokerUrl, runToken, cfg, bot }), { mode: 0o600 });
+      try {
+        fs.chmodSync(configPath, 0o600);
+      } catch {
+        // ignore on non-POSIX
+      }
 
-        child.stdout?.on("data", (c) => outChunks.push(Buffer.from(c)));
-        child.stderr?.on("data", (c) => errChunks.push(Buffer.from(c)));
-        child.on("error", (err) => finish(err));
-        child.on("close", (code, sig) => {
-          const stdout = Buffer.concat(outChunks).toString("utf8");
-          const stderr = Buffer.concat(errChunks).toString("utf8");
-          if (code === 0) finish(null, stdout, stderr);
-          else finish(new Error(`Hermes exited (${sig || code}) ${(stderr || stdout).slice(0, 300)}`.trim()));
-        });
+      const out = await spawnBoundedSubprocess({
+        bin: binPath,
+        args,
+        cwd: hermesHome,
+        env: safeEnv,
+        timeoutMs,
+        signal,
+        label: "Hermes",
+        spawnFn,
+        onAbortRegister: (fn) => {
+          localAbort = fn;
+        },
+        preAbortMessage: "Hermes turn aborted before start.",
+        cancelMessage: "Hermes turn cancelled by kill switch.",
+        timeoutMessage: `Hermes turn timed out after ${timeoutMs}ms.`,
       });
 
       return { stdout: out.stdout, stderr: out.stderr, adapter: "hermes", provider };

@@ -1,6 +1,6 @@
 import { localDayStartIso } from "./config.mjs";
+import { sanitizeLine } from "./shared.mjs";
 
-const CTRL_BIDI_RE = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g;
 const KO_WEEKDAYS = ["일", "월", "화", "수", "목", "금", "토"];
 
 /**
@@ -238,7 +238,7 @@ function formatShortClock(iso) {
 }
 
 function sanitizeShort(raw, maxLen) {
-  return String(raw || "").replace(CTRL_BIDI_RE, " ").replace(/\s+/g, " ").trim().slice(0, maxLen);
+  return sanitizeLine(raw, maxLen);
 }
 
 function hasNonEmptyJsonArray(raw) {

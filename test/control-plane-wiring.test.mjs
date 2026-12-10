@@ -83,7 +83,19 @@ test("All UI static assets enforce strict CSP and Zero-XSS invariants", async ()
   const { port } = await app.start({ enableScheduler: false });
   const base = `http://127.0.0.1:${port}`;
   try {
-    const paths = ["/", "/index.html", "/tokens.css", "/styles.css", "/icons.js", "/app.js", "/manifest.webmanifest"];
+    const paths = [
+      "/",
+      "/index.html",
+      "/tokens.css",
+      "/styles.css",
+      "/icons.js",
+      "/state.js",
+      "/views-workspace.js",
+      "/views-manage.js",
+      "/modals.js",
+      "/app.js",
+      "/manifest.webmanifest",
+    ];
     for (const p of paths) {
       const res = await fetch(`${base}${p}`);
       assert.equal(res.status, 200, `${p} must return 200`);
@@ -102,6 +114,10 @@ test("All UI static assets enforce strict CSP and Zero-XSS invariants", async ()
         assert.equal(/\son[a-z]+\s*=/i.test(body), false, `${p} must have zero inline event handlers`);
         assert.equal(/\sstyle\s*=/i.test(body), false, `${p} must have zero inline style attributes`);
       }
+    }
+    for (const blockedPath of ["/views/app.js", "/../package.json"]) {
+      const blockedRes = await fetch(`${base}${blockedPath}`);
+      assert.equal(blockedRes.status, 404, `${blockedPath} must be blocked by UI static allowlist`);
     }
   } finally {
     await app.stop();

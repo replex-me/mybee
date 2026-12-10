@@ -7,19 +7,43 @@ import { createRuntimeAdapterRegistry } from "./adapters/registry.mjs";
 import { buildHermesGatewayConfig } from "./adapters/hermes-adapter.mjs";
 import { listBots, loadBotsFromDir } from "./bot-loader.mjs";
 import { detectClisAsync } from "./cli-runner.mjs";
-import { localDayKey, localDayStartIso, timingSafeEqualStr } from "./config.mjs";
+import { timingSafeEqualStr } from "./config.mjs";
 import { openDatabase, setAuditRedactor } from "./db.mjs";
 import { runDoctorAsync } from "./doctor.mjs";
 import { GmaBridge } from "./gma-bridge.mjs";
 import { sendL2PushNotification } from "./notify.mjs";
+import { handleOperatorMcp } from "./operator-mcp.mjs";
+import {
+  buildFilteredSummary,
+  buildMemoryCounts,
+  buildOverview,
+  buildUndoStats,
+  enrichBotsForUi,
+  listCapabilitiesSummary,
+  redactRunRow,
+} from "./overview.mjs";
 import { listPolicyRules, promoteTrustRule, revokeAllPolicyRules, revokePolicyRule, updateBotCapabilityLevel } from "./policy.mjs";
 import { BotScheduler } from "./scheduler.mjs";
+import { extractBearerToken, httpError } from "./shared.mjs";
 import { BlindVault } from "./vault.mjs";
 import { CapabilityBroker } from "./broker.mjs";
 import { buildCapabilityRegistry } from "./capabilities/index.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const UI_DIR = path.resolve(__dirname, "..", "ui");
+const UI_STATIC_ALLOWLIST = new Set([
+  "/",
+  "/index.html",
+  "/tokens.css",
+  "/styles.css",
+  "/icons.js",
+  "/state.js",
+  "/views-workspace.js",
+  "/views-manage.js",
+  "/modals.js",
+  "/app.js",
+  "/manifest.webmanifest",
+]);
 const MAX_BODY_BYTES = 512 * 1024;
 const SESSION_TTL_MS = 12 * 3600 * 1000;
 const MAX_SSE_CLIENTS = 32;
@@ -74,6 +98,10 @@ export function createKernelApp(cfg, opts = {}) {
     }
   };
   const ssePingTimer = setInterval(() => {
+    const now = Date.now();
+    for (const [tok, exp] of sessionTokens) {
+      if (exp <= now) sessionTokens.delete(tok);
+    }
     for (const res of sseClients) {
       try {
         if (!res.destroyed && !res.writableEnded) res.write(": ping\n\n");
@@ -169,20 +197,7 @@ export function createKernelApp(cfg, opts = {}) {
       if (req.method !== "POST") return writeJson(res, 405, { error: "Method not allowed" });
       const auth = broker.authenticateRunToken(String(req.headers.authorization || ""));
       if (!auth) return writeJson(res, 401, { error: "Invalid or expired run token" });
-      let body;
-      try {
-        body = await readJsonBody(req, { strictContentType: true });
-      } catch (err) {
-        return writeJson(res, err.statusCode === 415 ? 415 : 200, err.statusCode === 415
-          ? { error: err.message }
-          : { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } });
-      }
-      const rpcResp = await broker.handleMcpRequest(auth.sess, body);
-      if (rpcResp === null) {
-        res.writeHead(202, { "Content-Length": 0, "X-Content-Type-Options": "nosniff" });
-        return res.end();
-      }
-      return writeJson(res, 200, rpcResp);
+      return dispatchJsonRpcHttp(req, res, (body) => broker.handleMcpRequest(auth.sess, body));
     }
 
     // Broker-only ephemeral mode stops cleanly here so running CLIs cannot reach /api/* or /mcp
@@ -191,16 +206,7 @@ export function createKernelApp(cfg, opts = {}) {
     }
 
     // 4. Static Calm PWA UI shell (strictly safe public files, 0 secrets inside)
-    if (
-      (req.method === "GET" || req.method === "HEAD") &&
-      (pathname === "/" ||
-        pathname === "/index.html" ||
-        pathname === "/app.js" ||
-        pathname === "/icons.js" ||
-        pathname === "/styles.css" ||
-        pathname === "/tokens.css" ||
-        pathname === "/manifest.webmanifest")
-    ) {
+    if ((req.method === "GET" || req.method === "HEAD") && UI_STATIC_ALLOWLIST.has(pathname)) {
       return serveUiAsset(res, pathname === "/" ? "/index.html" : pathname, req.method === "HEAD");
     }
 
@@ -210,20 +216,9 @@ export function createKernelApp(cfg, opts = {}) {
       if (!checkMcpAuth(req, cfg)) {
         return writeJson(res, 401, { error: "Unauthorized MCP caller" });
       }
-      let body;
-      try {
-        body = await readJsonBody(req, { strictContentType: true });
-      } catch (err) {
-        return writeJson(res, err.statusCode === 415 ? 415 : 200, err.statusCode === 415
-          ? { error: err.message }
-          : { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } });
-      }
-      const rpcResp = await handleOperatorMcp(body, { db, cfg, broker, scheduler, gma, vault, adapterRegistry, listenPort });
-      if (rpcResp === null) {
-        res.writeHead(202, { "Content-Length": 0, "X-Content-Type-Options": "nosniff" });
-        return res.end();
-      }
-      return writeJson(res, 200, rpcResp);
+      return dispatchJsonRpcHttp(req, res, (body) =>
+        handleOperatorMcp(body, { db, cfg, broker, scheduler, gma, vault, adapterRegistry, listenPort }),
+      );
     }
 
     // 5b. Dedicated External Messenger Gateway Webhook (/api/gateway/inbound, strict token isolation + auto-taint)
@@ -265,9 +260,8 @@ export function createKernelApp(cfg, opts = {}) {
       return writeJson(res, 200, { ok: true, sessionToken, expiresAt, user: cfg.uiUser });
     }
     if (req.method === "POST" && pathname === "/api/auth/logout") {
-      const hdr = String(req.headers.authorization || "");
-      if (hdr.startsWith("Bearer ")) {
-        const tok = hdr.slice(7).trim();
+      const tok = extractBearerToken(req.headers.authorization);
+      if (tok) {
         sessionTokens.delete(shaToken(tok));
       }
       return writeJson(res, 200, { ok: true });
@@ -338,7 +332,18 @@ export function createKernelApp(cfg, opts = {}) {
       }
 
       if (req.method === "GET" && pathname === "/api/inbox") {
-        return writeJson(res, 200, { ok: true, items: broker.listInboxTickets() });
+        const limit = Math.min(200, Math.max(1, Math.floor(Number(url.searchParams.get("limit") || 100) || 100)));
+        const offset = Math.min(100_000, Math.max(0, Math.floor(Number(url.searchParams.get("offset") || 0) || 0)));
+        const total = broker.countInboxTickets();
+        const items = broker.listInboxTickets({ limit, offset });
+        return writeJson(res, 200, {
+          ok: true,
+          items,
+          total,
+          limit,
+          offset,
+          truncated: offset + items.length < total,
+        });
       }
 
       const approveMatch = pathname.match(/^\/api\/tickets\/([^/]+)\/approve$/);
@@ -520,6 +525,8 @@ export function createKernelApp(cfg, opts = {}) {
         const scope = url.searchParams.get("scope") || "";
         const state = url.searchParams.get("state") || "";
         const mode = url.searchParams.get("mode") || "list";
+        const limit = Math.min(200, Math.max(1, Math.floor(Number(url.searchParams.get("limit") || 50) || 50)));
+        const offset = Math.min(100_000, Math.max(0, Math.floor(Number(url.searchParams.get("offset") || 0) || 0)));
         const allConflicts = gma.listConflicts({ scope });
         const lastAutoLearned = gma.getLastAutoLearned();
         const memCounts = buildMemoryCounts(db, allConflicts.length);
@@ -533,10 +540,15 @@ export function createKernelApp(cfg, opts = {}) {
           const conflictMemories = [...conflictIds]
             .map((id) => gma.getMemory(id))
             .filter((m) => m && (!q || `${m.text}\n${m.condition || ""}`.toLowerCase().includes(q.toLowerCase())));
+          const page = conflictMemories.slice(offset, offset + limit);
           return writeJson(res, 200, {
             ok: true,
             mode: "conflict",
-            memories: conflictMemories,
+            memories: page,
+            total: conflictMemories.length,
+            limit,
+            offset,
+            truncated: offset + page.length < conflictMemories.length,
             conflicts: allConflicts,
             lastAutoLearned,
             counts: memCounts,
@@ -556,16 +568,26 @@ export function createKernelApp(cfg, opts = {}) {
             ok: true,
             mode: "recall",
             memories: rec.items,
+            total: rec.items.length,
+            limit: 25,
+            offset: 0,
+            truncated: false,
             conflicts: allConflicts.length > 0 ? allConflicts : rec.conflicts,
             remoteStatus: rec.remoteStatus,
             lastAutoLearned,
             counts: memCounts,
           });
         }
+        const total = gma.countList({ scope, query: q, state });
+        const memories = gma.list({ scope, query: q, state, limit, offset });
         return writeJson(res, 200, {
           ok: true,
           mode: "list",
-          memories: gma.list({ scope, query: q, state }),
+          memories,
+          total,
+          limit,
+          offset,
+          truncated: offset + memories.length < total,
           conflicts: allConflicts,
           lastAutoLearned,
           counts: memCounts,
@@ -650,7 +672,7 @@ export function createKernelApp(cfg, opts = {}) {
     return writeJson(res, 404, { ok: false, error: "Not found" });
   }
 
-  let closed = false;
+  let stopPromise = null;
   return {
     db,
     vault,
@@ -662,7 +684,9 @@ export function createKernelApp(cfg, opts = {}) {
     server,
     start: (startOpts = {}) =>
       new Promise((resolve, reject) => {
-        broker.recoverPendingState();
+        if (routeMode === "full" && startOpts.recoverPendingState !== false) {
+          broker.recoverPendingState();
+        }
         server.once("error", reject);
         server.listen(cfg.port, cfg.host, () => {
           server.removeListener("error", reject);
@@ -675,36 +699,70 @@ export function createKernelApp(cfg, opts = {}) {
         });
       }),
     stop: async () => {
-      if (closed) return;
-      closed = true;
-      clearInterval(ssePingTimer);
-      scheduler.stop();
-      broker.close();
-      sessionTokens.clear();
-      for (const res of sseClients) {
+      if (stopPromise) return stopPromise;
+      stopPromise = (async () => {
+        clearInterval(ssePingTimer);
         try {
-          res.end();
-        } catch {
-          // ignore
+          scheduler.stop();
+          broker.close();
+          sessionTokens.clear();
+          for (const res of sseClients) {
+            try {
+              res.end();
+            } catch {
+              // ignore
+            }
+          }
+          sseClients.clear();
+          if (server.listening) {
+            await new Promise((resolve) => {
+              const force = setTimeout(() => {
+                if (typeof server.closeAllConnections === "function") server.closeAllConnections();
+                resolve();
+              }, 1500);
+              if (typeof force.unref === "function") force.unref();
+              if (typeof server.closeIdleConnections === "function") server.closeIdleConnections();
+              server.close(() => {
+                clearTimeout(force);
+                resolve();
+              });
+            });
+          }
+          await Promise.all([scheduler.waitForIdle(2000), broker.waitForIdle(2000)]);
+          let flushTimer = null;
+          await Promise.race([
+            gma.flushSync(),
+            new Promise((resolve) => {
+              flushTimer = setTimeout(resolve, 2000);
+              if (typeof flushTimer.unref === "function") flushTimer.unref();
+            }),
+          ]).finally(() => clearTimeout(flushTimer));
+        } finally {
+          db.close();
         }
-      }
-      sseClients.clear();
-      if (server.listening) {
-        await new Promise((resolve) => {
-          const force = setTimeout(() => {
-            if (typeof server.closeAllConnections === "function") server.closeAllConnections();
-            resolve();
-          }, 1500);
-          if (typeof server.closeIdleConnections === "function") server.closeIdleConnections();
-          server.close(() => {
-            clearTimeout(force);
-            resolve();
-          });
-        });
-      }
-      db.close();
+      })();
+      return stopPromise;
     },
   };
+}
+
+async function dispatchJsonRpcHttp(req, res, handler) {
+  let body;
+  try {
+    body = await readJsonBody(req, { strictContentType: true });
+  } catch (err) {
+    return writeJson(
+      res,
+      err.statusCode === 415 ? 415 : 200,
+      err.statusCode === 415 ? { error: err.message } : { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } },
+    );
+  }
+  const rpcResp = await handler(body);
+  if (rpcResp === null) {
+    res.writeHead(202, { "Content-Length": 0, "X-Content-Type-Options": "nosniff" });
+    return res.end();
+  }
+  return writeJson(res, 200, rpcResp);
 }
 
 function serveUiAsset(res, relPath, headOnly = false) {
@@ -734,7 +792,12 @@ function serveUiAsset(res, relPath, headOnly = false) {
     "Cache-Control": "no-cache",
   });
   if (headOnly) return res.end();
-  fs.createReadStream(fullPath).pipe(res);
+  const stream = fs.createReadStream(fullPath);
+  stream.on("error", () => {
+    if (!res.headersSent) res.writeHead(404);
+    res.destroy();
+  });
+  stream.pipe(res);
 }
 
 function isOriginAllowed(origin, cfg, listenPort) {
@@ -776,8 +839,8 @@ function isHostAllowed(hostHeader, cfg, listenPort) {
 function checkDirectCredentials(req, cfg) {
   if (!cfg.requireAuth) return true;
   const header = String(req.headers.authorization || "");
-  if (header.startsWith("Bearer ")) {
-    const tok = header.slice(7).trim();
+  const tok = extractBearerToken(header);
+  if (tok) {
     if (cfg.apiToken && timingSafeEqualStr(tok, cfg.apiToken)) return true;
     if (cfg.uiPassword && timingSafeEqualStr(tok, cfg.uiPassword)) return true;
     return false;
@@ -799,15 +862,12 @@ function checkDirectCredentials(req, cfg) {
 
 function checkOperatorAuth(req, cfg, sessionTokens) {
   if (!cfg.requireAuth) return true;
-  const header = String(req.headers.authorization || "");
-  if (header.startsWith("Bearer ")) {
-    const tok = header.slice(7).trim();
-    if (sessionTokens) {
-      const rec = sessionTokens.get(shaToken(tok));
-      if (rec) {
-        if (rec.expiresAt > Date.now()) return true;
-        sessionTokens.delete(shaToken(tok));
-      }
+  const tok = extractBearerToken(req.headers.authorization);
+  if (tok && sessionTokens) {
+    const rec = sessionTokens.get(shaToken(tok));
+    if (rec) {
+      if (rec.expiresAt > Date.now()) return true;
+      sessionTokens.delete(shaToken(tok));
     }
   }
   return checkDirectCredentials(req, cfg);
@@ -827,307 +887,14 @@ function decodeParam(raw) {
 
 function checkMcpAuth(req, cfg) {
   if (!cfg.requireAuth) return true;
-  const header = String(req.headers.authorization || "");
-  if (!header.startsWith("Bearer ")) return false;
-  const tok = header.slice(7).trim();
-  return Boolean(cfg.mcpToken && timingSafeEqualStr(tok, cfg.mcpToken));
+  const tok = extractBearerToken(req.headers.authorization);
+  return Boolean(tok && cfg.mcpToken && timingSafeEqualStr(tok, cfg.mcpToken));
 }
 
 function checkGatewayAuth(req, cfg) {
   if (!cfg.requireAuth) return true;
-  const header = String(req.headers.authorization || "");
-  if (!header.startsWith("Bearer ")) return false;
-  const tok = header.slice(7).trim();
-  return Boolean(cfg.gatewayToken && timingSafeEqualStr(tok, cfg.gatewayToken));
-}
-
-async function buildOverview({ db, cfg, broker, adapterRegistry, gma = null, listenPort = null }) {
-  const inbox = broker.listInboxTickets();
-  const bots = listBots(db);
-  const day = localDayKey();
-  const todayStart = localDayStartIso();
-  const nowIso = new Date().toISOString();
-  const budgetSum = db
-    .prepare(`SELECT COALESCE(SUM(cli_runs),0) AS cliRuns, COALESCE(SUM(tool_calls),0) AS toolCalls FROM budget_ledger WHERE day = ?`)
-    .get(day);
-  const digestCount = db.prepare(`SELECT COUNT(*) AS cnt FROM digest_items WHERE created_at >= ?`).get(todayStart);
-  const filteredNoopCount = db.prepare(`SELECT COUNT(*) AS cnt FROM runs WHERE status = 'filtered_noop' AND started_at >= ?`).get(todayStart);
-  const completedCount = db.prepare(`SELECT COUNT(*) AS cnt FROM runs WHERE status = 'completed' AND dry_run = 0 AND started_at >= ?`).get(todayStart);
-  const undoAvailable = db.prepare(`SELECT COUNT(*) AS cnt FROM undo_log WHERE reverted_at IS NULL`).get();
-  const memoryActive = db.prepare(`SELECT COUNT(*) AS cnt FROM gma_memories WHERE state = 'active' AND provenance = 'human'`).get();
-  const memoryCand = db.prepare(`SELECT COUNT(*) AS cnt FROM gma_memories WHERE state = 'candidate'`).get();
-  const activeRules = db
-    .prepare(`SELECT COUNT(*) AS cnt FROM policy_rules WHERE enabled = 1 AND (expires_at IS NULL OR expires_at > ?)`)
-    .get(nowIso);
-  const conflictCount = gma ? gma.listConflicts().length : 0;
-  const [clis, adapters] = await Promise.all([
-    detectClisAsync(cfg),
-    adapterRegistry ? adapterRegistry.detectAllAsync(cfg) : Promise.resolve(null),
-  ]);
-
-  const hasGlobalKill = Boolean(
-    db.prepare(`SELECT COUNT(*) AS cnt FROM bots WHERE killed = 1 AND killed_by = 'global'`).get()?.cnt > 0,
-  );
-
-  return {
-    ok: true,
-    quiet: inbox.length === 0,
-    globalKilled: hasGlobalKill,
-    node: { host: cfg.host, port: listenPort ?? cfg.port },
-    counts: {
-      inboxPending: inbox.length,
-      botsEnabled: bots.filter((b) => b.enabled && !b.killed).length,
-      botsKilled: bots.filter((b) => b.killed).length,
-      botsTotal: bots.length,
-      todayCliRuns: budgetSum?.cliRuns || 0,
-      todayFilteredNoop: filteredNoopCount?.cnt || 0,
-      todayCompleted: completedCount?.cnt || 0,
-      todayDigests: digestCount?.cnt || 0,
-      undoAvailable: undoAvailable?.cnt || 0,
-      memoriesActive: memoryActive?.cnt || 0,
-      memoriesCandidate: memoryCand?.cnt || 0,
-      memoriesConflict: conflictCount,
-      activePolicyRules: activeRules?.cnt || 0,
-    },
-    clis,
-    adapters,
-  };
-}
-
-function redactRunRow(vault, row) {
-  if (!row || typeof row !== "object") return row;
-  const out = { ...row };
-  for (const field of ["summary", "filter_output", "filterOutput", "error"]) {
-    if (typeof out[field] === "string") {
-      out[field] = vault.redactOutput(out[field]);
-    }
-  }
-  if (out.taintedSources !== undefined) {
-    out.taintedSources = vault.redactOutput(out.taintedSources);
-  }
-  return out;
-}
-
-function enrichBotsForUi(db, bots, registry, vault) {
-  const recentStmt = db.prepare(
-    `SELECT id, status, trigger_type, dry_run, cli_used, started_at, finished_at, summary
-     FROM runs WHERE bot_id = ? ORDER BY started_at DESC LIMIT 7`,
-  );
-  const levelOrder = { L0: 0, L1: 1, L2: 2, L3: 3 };
-  return bots.map((b) => {
-    const rawRuns = recentStmt.all(b.id);
-    const recentRuns = rawRuns
-      .slice()
-      .reverse()
-      .map((r) =>
-        redactRunRow(vault, {
-          id: r.id,
-          status: r.status,
-          triggerType: r.trigger_type,
-          dryRun: Boolean(r.dry_run),
-          cliUsed: r.cli_used,
-          startedAt: r.started_at,
-          finishedAt: r.finished_at,
-          summary: r.summary,
-        }),
-      );
-    const capEntries = Object.entries(b.config?.capabilityLevels || {}).sort(
-      (a, b2) => (levelOrder[a[1]] ?? 9) - (levelOrder[b2[1]] ?? 9),
-    );
-    const stepsSummary = [];
-    if (b.filterCmd) {
-      stepsSummary.push({ label: "0원 1차 필터", capability: "stage1_filter", level: "FILTER" });
-    }
-    for (const [capName, lvl] of capEntries) {
-      const capMeta = registry.get(capName);
-      stepsSummary.push({
-        label: capMeta?.title || capName,
-        capability: capName,
-        level: lvl,
-      });
-    }
-    return {
-      ...b,
-      recentRuns,
-      stepsSummary,
-    };
-  });
-}
-
-function buildFilteredSummary(db) {
-  const todayStart = localDayStartIso();
-  const sevenDaysAgo = new Date(Date.now() - 7 * 86400 * 1000).toISOString();
-  const todayRows = db
-    .prepare(`SELECT status, dry_run FROM runs WHERE started_at >= ?`)
-    .all(todayStart);
-  let todayFiltered = 0;
-  let todayLlm = 0;
-  for (const r of todayRows) {
-    if (r.status === "filtered_noop") todayFiltered += 1;
-    else if (!r.dry_run) todayLlm += 1;
-  }
-  const byBotRows = db
-    .prepare(
-      `SELECT bot_id,
-              COUNT(*) AS total_checks,
-              SUM(CASE WHEN status = 'filtered_noop' THEN 1 ELSE 0 END) AS filtered_noop,
-              SUM(CASE WHEN status != 'filtered_noop' AND dry_run = 0 THEN 1 ELSE 0 END) AS llm_runs,
-              MAX(started_at) AS last_run_at
-       FROM runs WHERE started_at >= ? GROUP BY bot_id ORDER BY total_checks DESC`,
-    )
-    .all(sevenDaysAgo);
-
-  return {
-    today: {
-      totalChecks: todayRows.length,
-      filteredNoop: todayFiltered,
-      llmRuns: todayLlm,
-    },
-    byBot: byBotRows.map((r) => ({
-      botId: r.bot_id,
-      totalChecks: r.total_checks || 0,
-      filteredNoop: r.filtered_noop || 0,
-      llmRuns: r.llm_runs || 0,
-      lastRunAt: r.last_run_at || null,
-    })),
-  };
-}
-
-function buildUndoStats(db) {
-  const row = db
-    .prepare(
-      `SELECT SUM(CASE WHEN reverted_at IS NULL THEN 1 ELSE 0 END) AS available,
-              SUM(CASE WHEN reverted_at IS NOT NULL AND reverted_at != 'reverting' THEN 1 ELSE 0 END) AS reverted
-       FROM undo_log`,
-    )
-    .get();
-  return {
-    available: row?.available || 0,
-    reverted: row?.reverted || 0,
-  };
-}
-
-function buildMemoryCounts(db, conflictCount) {
-  const total = db.prepare(`SELECT COUNT(*) AS cnt FROM gma_memories`).get()?.cnt || 0;
-  const active = db.prepare(`SELECT COUNT(*) AS cnt FROM gma_memories WHERE state = 'active'`).get()?.cnt || 0;
-  const candidate = db.prepare(`SELECT COUNT(*) AS cnt FROM gma_memories WHERE state = 'candidate'`).get()?.cnt || 0;
-  return {
-    total,
-    active,
-    candidate,
-    conflict: conflictCount,
-  };
-}
-
-function listCapabilitiesSummary(registry) {
-  const arr = [];
-  for (const cap of registry.values()) {
-    arr.push({
-      name: cap.name,
-      title: cap.title,
-      defaultLevel: cap.defaultLevel,
-      hardLocked: Boolean(cap.hardLocked),
-      irreversible: Boolean(cap.irreversible),
-      externalEffect: Boolean(cap.externalEffect),
-    });
-  }
-  return arr;
-}
-
-async function handleOperatorMcp(rpc, { db, cfg, broker, scheduler, gma, vault, adapterRegistry, listenPort }) {
-  if (Array.isArray(rpc)) {
-    return { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Batch requests are not supported." } };
-  }
-  if (!rpc || typeof rpc !== "object") {
-    return { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid JSON-RPC request." } };
-  }
-  const isNotification = !Object.hasOwn(rpc, "id") || rpc.id === undefined;
-  const { id = null, method, params = {} } = rpc;
-  if (method === "initialize") {
-    return {
-      jsonrpc: "2.0",
-      id,
-      result: {
-        protocolVersion: "2024-11-05",
-        capabilities: { tools: {} },
-        serverInfo: { name: "mybee-operator", version: "0.1.0" },
-      },
-    };
-  }
-  if (method === "notifications/initialized" || method === "ping") {
-    return isNotification ? null : { jsonrpc: "2.0", id, result: {} };
-  }
-  if (isNotification) {
-    return null;
-  }
-  if (method === "tools/list") {
-    return {
-      jsonrpc: "2.0",
-      id,
-      result: {
-        tools: [
-          { name: "kernel_status", description: "로컬 에이전트 커널 전체 상태 및 미결재 건수 조회", inputSchema: { type: "object", additionalProperties: false, properties: {} } },
-          { name: "kernel_inbox", description: "결재함(L2 대기 티켓) 목록 조회", inputSchema: { type: "object", additionalProperties: false, properties: {} } },
-          { name: "kernel_approve", description: "L2 결재 티켓 승인 및 결정론 실행", inputSchema: { type: "object", additionalProperties: false, properties: { ticketId: { type: "string" }, delayMs: { type: "number" } }, required: ["ticketId"] } },
-          { name: "kernel_reject", description: "L2 결재 티켓 거절 및 GMA 반례 기록", inputSchema: { type: "object", additionalProperties: false, properties: { ticketId: { type: "string" }, reason: { type: "string" } }, required: ["ticketId"] } },
-          { name: "kernel_run_bot", description: "특정 봇 실행 또는 Dry-Run 점검", inputSchema: { type: "object", additionalProperties: false, properties: { botId: { type: "string" }, dryRun: { type: "boolean" }, instruction: { type: "string" } }, required: ["botId"] } },
-          { name: "kernel_undo", description: "L1 자동 실행 작업 1클릭 되돌리기", inputSchema: { type: "object", additionalProperties: false, properties: { undoId: { type: "string" } }, required: ["undoId"] } },
-          { name: "kernel_memory_list", description: "GMA 판단 기준·예외 기억 조회", inputSchema: { type: "object", additionalProperties: false, properties: { scope: { type: "string" }, query: { type: "string" }, state: { type: "string" } } } },
-          { name: "kernel_memory_search", description: "GMA 상황 회상(FTS5 트라이그램 + 그래프 확산 + gma-hub 연동)", inputSchema: { type: "object", additionalProperties: false, properties: { query: { type: "string" }, scope: { type: "string" }, limit: { type: "integer" } }, required: ["query"] } },
-          { name: "kernel_memory_record", description: "GMA 기준·선호·반례 기록", inputSchema: { type: "object", additionalProperties: false, properties: { text: { type: "string" }, scope: { type: "string" }, kind: { type: "string" }, condition: { type: "string" } }, required: ["text"] } },
-          { name: "kernel_memory_correct", description: "기존 GMA 기준 정정(이력 보존)", inputSchema: { type: "object", additionalProperties: false, properties: { id: { type: "string" }, text: { type: "string" }, condition: { type: "string" }, reason: { type: "string" } }, required: ["id", "text"] } },
-          { name: "kernel_policy_rules", description: "승격된 L1 신뢰 규칙 목록 조회", inputSchema: { type: "object", additionalProperties: false, properties: {} } },
-          { name: "kernel_policy_revoke", description: "승격된 L1 신뢰 규칙 즉시 회수", inputSchema: { type: "object", additionalProperties: false, properties: { ruleId: { type: "string" } }, required: ["ruleId"] } },
-          { name: "kernel_adapters", description: "런타임 어댑터(Native/Paseo/Hermes) 감지 및 상태 조회", inputSchema: { type: "object", additionalProperties: false, properties: {} } },
-          { name: "kernel_kill_all", description: "전체 봇 비상 정지 및 모든 런타임 어댑터 실행 즉시 중단", inputSchema: { type: "object", additionalProperties: false, properties: { reason: { type: "string" } } } },
-        ],
-      },
-    };
-  }
-  if (method === "tools/call") {
-    try {
-      const name = params.name;
-      const args = params.arguments || {};
-      let result;
-      if (name === "kernel_status") result = await buildOverview({ db, cfg, broker, adapterRegistry, gma, listenPort });
-      else if (name === "kernel_inbox") result = broker.listInboxTickets();
-      else if (name === "kernel_approve") result = await broker.approveTicket(args.ticketId, { delayMs: args.delayMs ?? 0, actor: "mcp" });
-      else if (name === "kernel_reject") result = broker.rejectTicket(args.ticketId, { reason: args.reason || "", actor: "mcp" });
-      else if (name === "kernel_run_bot") result = await scheduler.runBot(args.botId, { triggerType: "mcp", dryRun: Boolean(args.dryRun), userInstruction: args.instruction });
-      else if (name === "kernel_undo") result = await broker.revertUndo(args.undoId);
-      else if (name === "kernel_memory_list") result = gma.list({ scope: args.scope || "", query: args.query || "", state: args.state || "" });
-      else if (name === "kernel_memory_search") result = await gma.recallContext({ query: args.query, scope: args.scope || "", topK: args.limit || 10 });
-      else if (name === "kernel_memory_record") result = gma.record({ text: args.text, scope: args.scope || "global", kind: args.kind || "rule", condition: args.condition || "", source: "mcp", actor: "human" });
-      else if (name === "kernel_memory_correct") result = gma.correct({ id: args.id, text: args.text, condition: args.condition, reason: args.reason || "MCP 정정", actor: "human" });
-      else if (name === "kernel_policy_rules") result = listPolicyRules(db);
-      else if (name === "kernel_policy_revoke") result = revokePolicyRule(db, args.ruleId, "mcp");
-      else if (name === "kernel_adapters") result = adapterRegistry ? await adapterRegistry.detectAllAsync(cfg) : { defaultAdapter: cfg.runtimeDefault || "native", adapters: [] };
-      else if (name === "kernel_kill_all") result = await scheduler.killAllBots("mcp");
-      else throw new Error(`Unknown operator tool: ${name}`);
-
-      const safeResult = vault ? vault.redactOutput(result) : result;
-      return {
-        jsonrpc: "2.0",
-        id,
-        result: { content: [{ type: "text", text: JSON.stringify(safeResult, null, 2) }] },
-      };
-    } catch (err) {
-      const rawErr = err?.message || String(err);
-      const safeErr = String(vault ? vault.redactOutput(String(rawErr)) : rawErr);
-      return {
-        jsonrpc: "2.0",
-        id,
-        result: { isError: true, content: [{ type: "text", text: safeErr }] },
-      };
-    }
-  }
-  return { jsonrpc: "2.0", id, error: { code: -32601, message: `Method not found: ${method}` } };
-}
-
-function httpError(statusCode, message) {
-  const err = new Error(message);
-  err.statusCode = statusCode;
-  return err;
+  const tok = extractBearerToken(req.headers.authorization);
+  return Boolean(tok && cfg.gatewayToken && timingSafeEqualStr(tok, cfg.gatewayToken));
 }
 
 async function readJsonObject(req) {

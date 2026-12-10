@@ -1,7 +1,8 @@
-import { execFile, execFileSync, spawn } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { resolveBinary, spawnBoundedSubprocess } from "./shared.mjs";
 
 const CLI_CANDIDATES = [
   { id: "claude", binNames: ["claude"], versionArgs: ["--version"], paths: ["/opt/homebrew/bin/claude", "/usr/local/bin/claude"] },
@@ -294,102 +295,24 @@ export async function runCliTurn({ cfg, cliId, prompt, brokerUrl, runToken, time
 }
 
 function spawnIsolatedChild({ bin, args, cwd, env, stdinText, timeoutMs, signal }) {
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(new Error("CLI turn aborted before start."));
-      return;
-    }
-
-    const child = spawn(bin, args, {
-      cwd,
-      env,
-      detached: true,
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-
-    const MAX_OUT = 2 * 1024 * 1024;
-    let outBytes = 0;
-    let errBytes = 0;
-    const outChunks = [];
-    const errChunks = [];
-    let settled = false;
-
-    const killGroup = () => {
-      if (child.pid) {
-        try {
-          process.kill(-child.pid, "SIGKILL");
-        } catch {
-          try {
-            child.kill("SIGKILL");
-          } catch {
-            // already dead
-          }
-        }
-      }
-    };
-
-    const onAbort = () => {
-      killGroup();
-      finish(new Error("CLI turn cancelled by kill switch."));
-    };
-    if (signal) signal.addEventListener("abort", onAbort, { once: true });
-
-    const timer = setTimeout(() => {
-      killGroup();
-      finish(new Error(`CLI turn timed out after ${timeoutMs}ms.`));
-    }, timeoutMs);
-
-    const finish = (err, stdout = "", stderr = "") => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (signal) signal.removeEventListener("abort", onAbort);
-      if (err) reject(err);
-      else resolve({ stdout, stderr });
-    };
-
-    child.stdout.on("data", (c) => {
-      outBytes += c.length;
-      if (outBytes <= MAX_OUT) outChunks.push(c);
-    });
-    child.stderr.on("data", (c) => {
-      errBytes += c.length;
-      if (errBytes <= MAX_OUT) errChunks.push(c);
-    });
-    child.on("error", (err) => finish(err));
-    child.on("close", (code, sig) => {
-      const stdout = Buffer.concat(outChunks).toString("utf8");
-      const stderr = Buffer.concat(errChunks).toString("utf8");
-      if (code === 0) {
-        finish(null, stdout, stderr);
-      } else {
-        const msg = `CLI exited (${sig || code}) ${(stderr || stdout || "").slice(0, 400)}`.trim();
-        finish(new Error(msg));
-      }
-    });
-
-    if (stdinText) {
-      child.stdin.write(stdinText);
-    }
-    child.stdin.end();
+  return spawnBoundedSubprocess({
+    bin,
+    args,
+    cwd,
+    env,
+    stdinText: stdinText || "",
+    timeoutMs,
+    signal,
+    label: "CLI",
+    errorSnippetMax: 400,
+    preAbortMessage: "CLI turn aborted before start.",
+    cancelMessage: "CLI turn cancelled by kill switch.",
+    timeoutMessage: `CLI turn timed out after ${timeoutMs}ms.`,
   });
 }
 
 function resolveExecutable(names, extraPaths) {
-  const pathDirs = (process.env.PATH || "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin").split(":");
-  for (const name of names) {
-    for (const candidate of [...extraPaths, ...pathDirs.map((d) => path.join(d, name))]) {
-      try {
-        if (candidate && fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-          fs.accessSync(candidate, fs.constants.X_OK);
-          return candidate;
-        }
-      } catch {
-        // continue
-      }
-    }
-  }
-  return null;
+  return resolveBinary(names, extraPaths);
 }
 
 async function inspectAuthStateAsync(cliId, cfg, installed) {

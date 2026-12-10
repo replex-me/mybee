@@ -1,13 +1,13 @@
 import crypto from "node:crypto";
 import path from "node:path";
 import { normalizeSingleEmail } from "./capabilities/mail.mjs";
-import { recordAudit } from "./db.mjs";
+import { recordAudit, runInTx } from "./db.mjs";
 import { rememberTrustedDomains } from "./risk.mjs";
+import { httpError, normalizeKey, safeParseJson } from "./shared.mjs";
 
 export const LEVELS = Object.freeze(["L0", "L1", "L2", "L3"]);
 const DOMAIN_RE = /^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/;
 const SERVICE_NAME_RE = /^[a-z0-9][a-z0-9._-]{1,80}$/;
-const CTRL_BIDI_RE = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g;
 
 /**
  * Evaluate effective execution policy level (L0~L3) fail-closed for a bot + capability + payload.
@@ -245,13 +245,15 @@ export function promoteTrustRule(db, { botId, capability, condition, ticketId = 
   const id = crypto.randomUUID();
   const now = new Date().toISOString();
 
-  db.prepare(
-    `INSERT INTO policy_rules (id, bot_id, capability, level, match_condition_json, promoted_from_ticket_id, enabled, created_at, expires_at)
-     VALUES (?, ?, ?, 'L1', ?, ?, 1, ?, ?)`,
-  ).run(id, botId, capability, JSON.stringify(sanitized), ticketId || null, now, expiresAt);
+  runInTx(db, () => {
+    db.prepare(
+      `INSERT INTO policy_rules (id, bot_id, capability, level, match_condition_json, promoted_from_ticket_id, enabled, created_at, expires_at)
+       VALUES (?, ?, ?, 'L1', ?, ?, 1, ?, ?)`,
+    ).run(id, botId, capability, JSON.stringify(sanitized), ticketId || null, now, expiresAt);
 
-  if (sanitized.toDomain) rememberTrustedDomains(db, [sanitized.toDomain], "promoted");
-  if (sanitized.toEmail) rememberTrustedDomains(db, [sanitized.toEmail.split("@")[1]], "promoted");
+    if (sanitized.toDomain) rememberTrustedDomains(db, [sanitized.toDomain], "promoted");
+    if (sanitized.toEmail) rememberTrustedDomains(db, [sanitized.toEmail.split("@")[1]], "promoted");
+  });
 
   return { id, botId, capability, level: "L1", condition: sanitized, createdAt: now, expiresAt };
 }
@@ -329,15 +331,11 @@ function normalizeRelPrefix(raw) {
 }
 
 function safeJson(raw, fallback) {
-  try {
-    return JSON.parse(raw);
-  } catch {
-    return fallback;
-  }
+  return safeParseJson(raw, fallback);
 }
 
 function normalizeMatchText(s) {
-  return String(s || "").normalize("NFKC").replace(CTRL_BIDI_RE, "").toLowerCase();
+  return normalizeKey(s);
 }
 
 /**
@@ -373,22 +371,24 @@ export function listPolicyRules(db, opts = {}) {
  * @param {string} [actor]
  */
 export function revokePolicyRule(db, ruleId, actor = "human") {
-  const existing = db.prepare(`SELECT * FROM policy_rules WHERE id = ?`).get(ruleId);
-  if (!existing) throw policyErr(404, `Policy rule not found: ${ruleId}`);
-  if (!existing.enabled) throw policyErr(409, `Policy rule ${ruleId} is already revoked.`);
-  const upd = db.prepare(`UPDATE policy_rules SET enabled = 0 WHERE id = ? AND enabled = 1`).run(ruleId);
-  if (upd.changes !== 1) throw policyErr(409, `Concurrent modification prevented revoking rule ${ruleId}`);
-  recordAudit(db, actor, "POLICY_RULE_REVOKED", ruleId, {
-    botId: existing.bot_id,
-    capability: existing.capability,
+  return runInTx(db, () => {
+    const existing = db.prepare(`SELECT * FROM policy_rules WHERE id = ?`).get(ruleId);
+    if (!existing) throw policyErr(404, `Policy rule not found: ${ruleId}`);
+    if (!existing.enabled) throw policyErr(409, `Policy rule ${ruleId} is already revoked.`);
+    const upd = db.prepare(`UPDATE policy_rules SET enabled = 0 WHERE id = ? AND enabled = 1`).run(ruleId);
+    if (upd.changes !== 1) throw policyErr(409, `Concurrent modification prevented revoking rule ${ruleId}`);
+    recordAudit(db, actor, "POLICY_RULE_REVOKED", ruleId, {
+      botId: existing.bot_id,
+      capability: existing.capability,
+    });
+    return {
+      id: existing.id,
+      botId: existing.bot_id,
+      capability: existing.capability,
+      enabled: false,
+      condition: safeJson(existing.match_condition_json, {}),
+    };
   });
-  return {
-    id: existing.id,
-    botId: existing.bot_id,
-    capability: existing.capability,
-    enabled: false,
-    condition: safeJson(existing.match_condition_json, {}),
-  };
 }
 
 /**
@@ -398,9 +398,11 @@ export function revokePolicyRule(db, ruleId, actor = "human") {
  * @returns {{ revokedCount: number }}
  */
 export function revokeAllPolicyRules(db, actor = "human") {
-  const upd = db.prepare(`UPDATE policy_rules SET enabled = 0 WHERE enabled = 1`).run();
-  recordAudit(db, actor, "POLICY_ALL_RULES_REVOKED", "all", { revokedCount: upd.changes });
-  return { revokedCount: upd.changes };
+  return runInTx(db, () => {
+    const upd = db.prepare(`UPDATE policy_rules SET enabled = 0 WHERE enabled = 1`).run();
+    recordAudit(db, actor, "POLICY_ALL_RULES_REVOKED", "all", { revokedCount: upd.changes });
+    return { revokedCount: upd.changes };
+  });
 }
 
 /**
@@ -430,41 +432,41 @@ export function updateBotCapabilityLevel(db, { botId, capability, level, registr
     );
   }
 
-  const botRow = db.prepare(`SELECT id, config_json FROM bots WHERE id = ?`).get(botId);
-  if (!botRow) throw policyErr(404, `Bot not found: ${botId}`);
-  const cfg = safeJson(botRow.config_json, {});
-  const capLevels = cfg.capabilityLevels || {};
-  if (!Object.hasOwn(capLevels, capability)) {
-    throw policyErr(403, `Capability '${capability}' is not in bot '${botId}' allowlist.`);
-  }
-  const prevLevel = capLevels[capability];
-  capLevels[capability] = targetLevel;
-  cfg.capabilityLevels = capLevels;
+  return runInTx(db, () => {
+    const botRow = db.prepare(`SELECT id, config_json FROM bots WHERE id = ?`).get(botId);
+    if (!botRow) throw policyErr(404, `Bot not found: ${botId}`);
+    const cfg = safeJson(botRow.config_json, {});
+    const capLevels = cfg.capabilityLevels || {};
+    if (!Object.hasOwn(capLevels, capability)) {
+      throw policyErr(403, `Capability '${capability}' is not in bot '${botId}' allowlist.`);
+    }
+    const prevLevel = capLevels[capability];
+    capLevels[capability] = targetLevel;
+    cfg.capabilityLevels = capLevels;
 
-  const nowIso = new Date().toISOString();
-  db.prepare(`UPDATE bots SET config_json = ?, updated_at = ? WHERE id = ?`).run(
-    JSON.stringify(cfg),
-    nowIso,
-    botId,
-  );
-  db.prepare(
-    `INSERT INTO bot_capability_overrides (bot_id, capability, level, actor, updated_at)
-     VALUES (?, ?, ?, ?, ?)
-     ON CONFLICT(bot_id, capability) DO UPDATE SET
-       level = excluded.level,
-       actor = excluded.actor,
-       updated_at = excluded.updated_at`,
-  ).run(botId, capability, targetLevel, actor, nowIso);
-  recordAudit(db, actor, "BOT_CAPABILITY_LEVEL_UPDATED", botId, {
-    capability,
-    prevLevel,
-    nextLevel: targetLevel,
+    const nowIso = new Date().toISOString();
+    db.prepare(`UPDATE bots SET config_json = ?, updated_at = ? WHERE id = ?`).run(
+      JSON.stringify(cfg),
+      nowIso,
+      botId,
+    );
+    db.prepare(
+      `INSERT INTO bot_capability_overrides (bot_id, capability, level, actor, updated_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(bot_id, capability) DO UPDATE SET
+         level = excluded.level,
+         actor = excluded.actor,
+         updated_at = excluded.updated_at`,
+    ).run(botId, capability, targetLevel, actor, nowIso);
+    recordAudit(db, actor, "BOT_CAPABILITY_LEVEL_UPDATED", botId, {
+      capability,
+      prevLevel,
+      nextLevel: targetLevel,
+    });
+    return { botId, capability, prevLevel, level: targetLevel };
   });
-  return { botId, capability, prevLevel, level: targetLevel };
 }
 
 function policyErr(statusCode, message) {
-  const err = new Error(message);
-  err.statusCode = statusCode;
-  return err;
+  return httpError(statusCode, message);
 }

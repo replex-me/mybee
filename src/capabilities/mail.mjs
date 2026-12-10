@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { CTRL_BIDI_TEST_RE } from "../shared.mjs";
 import { readBoundedFileNoFollow, resolveConfinedPath, writeFileNoFollow } from "./files.mjs";
 import {
   listUnreadViaGws,
@@ -11,7 +12,6 @@ import {
 
 const STRICT_EMAIL_RE =
   /^[A-Za-z0-9][A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]*@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+$/;
-const DISALLOWED_CTRL_BIDI_RE = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/;
 
 /**
  * Strictly parse and normalize a single plain email address (zero display names, commas, angle brackets, or bidi tricks).
@@ -22,7 +22,7 @@ export function normalizeSingleEmail(raw) {
   if (typeof raw !== "string") {
     throw new Error("Email address must be a string.");
   }
-  if (DISALLOWED_CTRL_BIDI_RE.test(raw)) {
+  if (CTRL_BIDI_TEST_RE.test(raw)) {
     throw new Error("Email address contains forbidden control or bidi characters.");
   }
   const trimmed = raw.trim();

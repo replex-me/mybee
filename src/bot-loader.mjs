@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { localDayKey } from "./config.mjs";
-import { recordAudit } from "./db.mjs";
+import { recordAudit, runInTx } from "./db.mjs";
 import { LEVELS } from "./policy.mjs";
 
 const BOT_ID_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
@@ -59,70 +59,72 @@ export function loadBotsFromDir(db, botsDir, opts = {}) {
  * @param {object} bot
  */
 export function upsertBotDefinition(db, bot) {
-  const existing = db.prepare(`SELECT id, enabled, killed, config_sha256 FROM bots WHERE id = ?`).get(bot.id);
-  const now = new Date().toISOString();
-  const enabledVal = existing ? existing.enabled : bot.enabled ? 1 : 0;
-  const killedVal = existing ? existing.killed : 0;
+  runInTx(db, () => {
+    const existing = db.prepare(`SELECT id, enabled, killed, config_sha256 FROM bots WHERE id = ?`).get(bot.id);
+    const now = new Date().toISOString();
+    const enabledVal = existing ? existing.enabled : bot.enabled ? 1 : 0;
+    const killedVal = existing ? existing.killed : 0;
 
-  if (existing && existing.config_sha256 && existing.config_sha256 !== bot.configSha256) {
-    recordAudit(db, "system", "BOT_CONFIG_CHANGED", bot.id, {
-      prevSha256: existing.config_sha256,
-      nextSha256: bot.configSha256,
-    });
-  }
+    if (existing && existing.config_sha256 && existing.config_sha256 !== bot.configSha256) {
+      recordAudit(db, "system", "BOT_CONFIG_CHANGED", bot.id, {
+        prevSha256: existing.config_sha256,
+        nextSha256: bot.configSha256,
+      });
+    }
 
-  const mergedConfig = {
-    ...bot.config,
-    capabilityLevels: applyCapabilityOverrides(db, bot.id, { ...(bot.config?.capabilityLevels || {}) }),
-  };
+    const mergedConfig = {
+      ...bot.config,
+      capabilityLevels: applyCapabilityOverrides(db, bot.id, { ...(bot.config?.capabilityLevels || {}) }),
+    };
 
-  db.prepare(
-    `INSERT INTO bots (
-      id, name, role, cli_primary, cli_fallback, schedule, filter_cmd,
-      daily_run_cap, max_tool_calls, max_consecutive_errors,
-      memory_scope, memory_top_k, output_mode, digest_slot,
-      enabled, killed, prerequisite, config_json, config_sha256, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(id) DO UPDATE SET
-      name = excluded.name,
-      role = excluded.role,
-      cli_primary = excluded.cli_primary,
-      cli_fallback = excluded.cli_fallback,
-      schedule = excluded.schedule,
-      filter_cmd = excluded.filter_cmd,
-      daily_run_cap = excluded.daily_run_cap,
-      max_tool_calls = excluded.max_tool_calls,
-      max_consecutive_errors = excluded.max_consecutive_errors,
-      memory_scope = excluded.memory_scope,
-      memory_top_k = excluded.memory_top_k,
-      output_mode = excluded.output_mode,
-      digest_slot = excluded.digest_slot,
-      prerequisite = excluded.prerequisite,
-      config_json = excluded.config_json,
-      config_sha256 = excluded.config_sha256,
-      updated_at = excluded.updated_at`,
-  ).run(
-    bot.id,
-    bot.name,
-    bot.role,
-    bot.cliPrimary,
-    bot.cliFallback,
-    bot.schedule,
-    bot.filterCmd,
-    bot.dailyRunCap,
-    bot.maxToolCalls,
-    bot.maxConsecutiveErrors,
-    bot.memoryScope,
-    bot.memoryTopK,
-    bot.outputMode,
-    bot.digestSlot,
-    enabledVal,
-    killedVal,
-    bot.prerequisite,
-    JSON.stringify(mergedConfig),
-    bot.configSha256,
-    now,
-  );
+    db.prepare(
+      `INSERT INTO bots (
+        id, name, role, cli_primary, cli_fallback, schedule, filter_cmd,
+        daily_run_cap, max_tool_calls, max_consecutive_errors,
+        memory_scope, memory_top_k, output_mode, digest_slot,
+        enabled, killed, prerequisite, config_json, config_sha256, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        name = excluded.name,
+        role = excluded.role,
+        cli_primary = excluded.cli_primary,
+        cli_fallback = excluded.cli_fallback,
+        schedule = excluded.schedule,
+        filter_cmd = excluded.filter_cmd,
+        daily_run_cap = excluded.daily_run_cap,
+        max_tool_calls = excluded.max_tool_calls,
+        max_consecutive_errors = excluded.max_consecutive_errors,
+        memory_scope = excluded.memory_scope,
+        memory_top_k = excluded.memory_top_k,
+        output_mode = excluded.output_mode,
+        digest_slot = excluded.digest_slot,
+        prerequisite = excluded.prerequisite,
+        config_json = excluded.config_json,
+        config_sha256 = excluded.config_sha256,
+        updated_at = excluded.updated_at`,
+    ).run(
+      bot.id,
+      bot.name,
+      bot.role,
+      bot.cliPrimary,
+      bot.cliFallback,
+      bot.schedule,
+      bot.filterCmd,
+      bot.dailyRunCap,
+      bot.maxToolCalls,
+      bot.maxConsecutiveErrors,
+      bot.memoryScope,
+      bot.memoryTopK,
+      bot.outputMode,
+      bot.digestSlot,
+      enabledVal,
+      killedVal,
+      bot.prerequisite,
+      JSON.stringify(mergedConfig),
+      bot.configSha256,
+      now,
+    );
+  });
 }
 
 /**

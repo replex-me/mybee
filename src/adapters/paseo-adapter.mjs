@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { buildSanitizedCliEnv } from "../cli-runner.mjs";
+import { resolveBinary, safeParseJson, spawnBoundedSubprocess } from "../shared.mjs";
 
 const PASEO_CACHE_TTL_MS = 30_000;
 const _paseoDetectCache = new Map();
@@ -29,30 +30,13 @@ export function clearPaseoDetectCache() {
  */
 export function resolvePaseoBin(cfg = {}) {
   const configured = cfg?.paseo?.binPath ? String(cfg.paseo.binPath).trim() : "";
-  const pathDirs = (process.env.PATH || "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
-    .split(":")
-    .filter(Boolean)
-    .map((d) => path.join(d, "paseo"));
-
-  const candidates = [
+  const extra = [
     ...(configured ? [configured] : []),
     "/Applications/Paseo.app/Contents/Resources/bin/paseo",
     "/opt/homebrew/bin/paseo",
     "/usr/local/bin/paseo",
-    ...pathDirs,
   ];
-
-  for (const cand of candidates) {
-    try {
-      if (cand && fs.existsSync(cand) && fs.statSync(cand).isFile()) {
-        fs.accessSync(cand, fs.constants.X_OK);
-        return cand;
-      }
-    } catch {
-      // continue checking remaining candidates
-    }
-  }
-  return null;
+  return resolveBinary("paseo", extra);
 }
 
 function buildStatusArgs(cfg) {
@@ -212,8 +196,14 @@ export function createPaseoAdapter(opts = {}) {
       activeAborters.get(botId).add(aborter);
     }
     return () => {
-      activeAgents.get(botId)?.delete(rec);
-      if (aborter) activeAborters.get(botId)?.delete(aborter);
+      if (!rec.cancelled || !rec.agentId || rec.stoppedIds.has(rec.agentId)) {
+        activeAgents.get(botId)?.delete(rec);
+        if (activeAgents.get(botId)?.size === 0) activeAgents.delete(botId);
+      }
+      if (aborter) {
+        activeAborters.get(botId)?.delete(aborter);
+        if (activeAborters.get(botId)?.size === 0) activeAborters.delete(botId);
+      }
     };
   }
 
@@ -222,61 +212,17 @@ export function createPaseoAdapter(opts = {}) {
       const res = await execFn(binPath, args, { env, timeout: timeoutMs, signal });
       return { stdout: String(res?.stdout || ""), stderr: String(res?.stderr || "") };
     }
-    const runner = spawnFn || spawn;
-    return await new Promise((resolve, reject) => {
-      if (signal?.aborted) {
-        reject(new Error("Paseo subprocess aborted before start."));
-        return;
-      }
-      const child = runner(binPath, args, {
-        env,
-        detached: true,
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-      const outChunks = [];
-      const errChunks = [];
-      let settled = false;
-
-      const killProc = () => {
-        if (child?.pid) {
-          try {
-            process.kill(-child.pid, "SIGKILL");
-          } catch {
-            try {
-              child.kill("SIGKILL");
-            } catch {
-              /* ignore */
-            }
-          }
-        }
-      };
-      const finish = (err, stdout = "", stderr = "") => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        if (signal) signal.removeEventListener("abort", onAbort);
-        if (err) reject(err);
-        else resolve({ stdout, stderr });
-      };
-      const onAbort = () => {
-        killProc();
-        finish(new Error("Paseo turn cancelled by kill switch."));
-      };
-      if (signal) signal.addEventListener("abort", onAbort, { once: true });
-      const timer = setTimeout(() => {
-        killProc();
-        finish(new Error(`Paseo subprocess timed out after ${timeoutMs}ms.`));
-      }, timeoutMs);
-
-      child.stdout?.on("data", (chunk) => outChunks.push(Buffer.from(chunk)));
-      child.stderr?.on("data", (chunk) => errChunks.push(Buffer.from(chunk)));
-      child.on("error", (err) => finish(err));
-      child.on("close", (code, sig) => {
-        const o = Buffer.concat(outChunks).toString("utf8");
-        const e = Buffer.concat(errChunks).toString("utf8");
-        if (code === 0) finish(null, o, e);
-        else finish(new Error(`Paseo exited (${sig || code}) ${(e || o).slice(0, 300)}`.trim()));
-      });
+    return spawnBoundedSubprocess({
+      bin: binPath,
+      args,
+      env,
+      timeoutMs,
+      signal,
+      label: "Paseo",
+      spawnFn: spawnFn || spawn,
+      preAbortMessage: "Paseo subprocess aborted before start.",
+      cancelMessage: "Paseo turn cancelled by kill switch.",
+      timeoutMessage: `Paseo subprocess timed out after ${timeoutMs}ms.`,
     });
   }
 
@@ -288,9 +234,18 @@ export function createPaseoAdapter(opts = {}) {
 
     const stopOne = async (id) => {
       if (!id || rec.stoppedIds.has(id)) return false;
-      rec.stoppedIds.add(id);
-      await runSubprocess(rec.binPath, ["stop", id, ...connArgs], { env: safeEnv, timeoutMs: 5000 });
-      return true;
+      if (rec.stopPromises.has(id)) return rec.stopPromises.get(id);
+      const stopPromise = (async () => {
+        try {
+          await runSubprocess(rec.binPath, ["stop", id, ...connArgs], { env: safeEnv, timeoutMs: 5000 });
+          rec.stoppedIds.add(id);
+          return true;
+        } finally {
+          rec.stopPromises.delete(id);
+        }
+      })();
+      rec.stopPromises.set(id, stopPromise);
+      return stopPromise;
     };
 
     if (rec.agentId) {
@@ -317,6 +272,8 @@ export function createPaseoAdapter(opts = {}) {
         }
       } catch {
         // best-effort fallback lookup
+      } finally {
+        if (stopped.length === 0) rec.stopByLabelPromise = null;
       }
       return stopped;
     })();
@@ -324,7 +281,8 @@ export function createPaseoAdapter(opts = {}) {
   }
 
   async function cancelBotRuns(botId, cfg = {}) {
-    const entries = [...(activeAgents.get(botId) || [])];
+    const agentSet = activeAgents.get(botId);
+    const entries = [...(agentSet || [])];
     for (const rec of entries) rec.cancelled = true;
     const aborters = [...(activeAborters.get(botId) || [])];
     for (const abortFn of aborters) {
@@ -339,11 +297,12 @@ export function createPaseoAdapter(opts = {}) {
       try {
         const ids = await stopTrackedOrByLabel(rec, cfg || rec.cfg);
         stopped.push(...ids);
+        if (agentSet) agentSet.delete(rec);
       } catch {
-        // best-effort stop cascade
+        // retain failed rec in activeAgents so subsequent cancel/kill can retry stopping it
       }
     }
-    activeAgents.delete(botId);
+    if (agentSet && agentSet.size === 0) activeAgents.delete(botId);
     activeAborters.delete(botId);
     return stopped;
   }
@@ -418,6 +377,7 @@ export function createPaseoAdapter(opts = {}) {
       cfg,
       cancelled: false,
       stoppedIds: new Set(),
+      stopPromises: new Map(),
       stopByLabelPromise: null,
     };
 
@@ -642,9 +602,5 @@ function extractLogsText(rawStdout) {
 }
 
 function safeJsonParse(raw) {
-  try {
-    return raw ? JSON.parse(raw) : null;
-  } catch {
-    return null;
-  }
+  return safeParseJson(raw, null);
 }

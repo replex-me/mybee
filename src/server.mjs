@@ -1,15 +1,17 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
+import net from "node:net";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRuntimeAdapterRegistry } from "./adapters/registry.mjs";
 import { buildHermesGatewayConfig } from "./adapters/hermes-adapter.mjs";
-import { listBots, loadBotsFromDir } from "./bot-loader.mjs";
+import { getBot, listBots, loadBotsFromDir } from "./bot-loader.mjs";
 import { approveConnectorsFile, loadConnectorsFromFile } from "./connector-loader.mjs";
 import { detectClisAsync } from "./cli-runner.mjs";
 import { localDayStartIso, timingSafeEqualStr } from "./config.mjs";
-import { openDatabase, setAuditRedactor } from "./db.mjs";
+import { openDatabase, runInTx, setAuditRedactor } from "./db.mjs";
 import { runDoctorAsync } from "./doctor.mjs";
 import {
   authenticateExternalBot,
@@ -22,7 +24,7 @@ import {
   rotateExternalBotToken,
   updateExternalBot,
 } from "./external-hub.mjs";
-import { GmaBridge } from "./gma-bridge.mjs";
+import { GmaBridge, preserveUnredactedMemoryFields } from "./gma-bridge.mjs";
 import { sendL2PushNotification, sendTestNotification } from "./notify.mjs";
 import { handleOperatorMcp } from "./operator-mcp.mjs";
 import {
@@ -39,6 +41,7 @@ import { BotScheduler } from "./scheduler.mjs";
 import { SUPPORTED_MCP_VERSIONS, extractBearerToken, httpError, safeParseJson } from "./shared.mjs";
 import { BlindVault } from "./vault.mjs";
 import { CapabilityBroker } from "./broker.mjs";
+import { pinWorkspaceRoot, warmupConfinedFsWorkerAsync } from "./capabilities/files.mjs";
 import { buildCapabilityRegistry } from "./capabilities/index.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -76,6 +79,9 @@ const MAX_SSE_CLIENTS = 32;
 export function createKernelApp(cfg, opts = {}) {
   const routeMode = opts.routes || "full";
   const db = openDatabase(cfg.dbPath);
+  const dbInstanceId = shaToken(
+    fs.existsSync(cfg.dbPath) ? fs.realpathSync(cfg.dbPath) : path.resolve(cfg.dbPath),
+  ).slice(0, 16);
   const vault = new BlindVault({
     ageFile: cfg.vaultAgeFile,
     ageKeyFile: cfg.ageIdentityFile,
@@ -90,11 +96,20 @@ export function createKernelApp(cfg, opts = {}) {
     ["runtime.gma_token", cfg.gmaToken],
     ["runtime.ntfy_token", cfg.ntfyToken],
     ["claude.oauth_token", cfg.claudeOauthToken],
+    ["gemini.api_key", cfg.geminiApiKey],
   ]) {
     if (v) vault._trackSecretValue(k, v);
   }
+  vault.warmupAgeSecrets();
   setAuditRedactor(db, (v) => vault.redactOutput(v));
-  const gma = new GmaBridge(db, { gmaUrl: cfg.gmaUrl, gmaToken: cfg.gmaToken });
+  if (cfg.workspaceRoot && fs.existsSync(cfg.workspaceRoot)) {
+    try {
+      pinWorkspaceRoot(cfg.workspaceRoot);
+    } catch {
+      // let confined file operations surface invalid/symlinked roots cleanly
+    }
+  }
+  const gma = new GmaBridge(db, { gmaUrl: cfg.gmaUrl, gmaToken: cfg.gmaToken, vault });
   let connectorState = loadConnectorsFromFile(cfg.connectorsFile, {
     db,
     fetchFn: opts.connectorFetchFn,
@@ -112,6 +127,357 @@ export function createKernelApp(cfg, opts = {}) {
   loadBotsFromDir(db, cfg.botsDir, { workspaceRoot: cfg.workspaceRoot });
 
   const sessionTokens = new Map();
+  const directLogoutEpoch = new Map();
+  const familyLogoutEpoch = new Map();
+  const runtimeRevokedFamilies = new Set();
+  const runtimeRevokedHashes = new Set();
+  const pendingDbRevocations = new Map();
+  const MAX_LOGOUT_EPOCH_ENTRIES = 5000;
+  const LOGOUT_EPOCH_TTL_MS = 5 * 60 * 1000;
+  const MAX_RUNTIME_REVOKED_ENTRIES = 10000;
+  const MAX_PENDING_DB_REVOCATIONS = 500;
+  const PENDING_DB_REVOCATION_TTL_MS = 30 * 60 * 1000;
+  const LOGOUT_RETRY_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+  const inFlightEpochKeys = new Map();
+  const retainEpochKey = (key) => {
+    if (!key) return;
+    inFlightEpochKeys.set(key, (inFlightEpochKeys.get(key) || 0) + 1);
+  };
+  const releaseEpochKey = (key) => {
+    if (!key) return;
+    const next = (inFlightEpochKeys.get(key) || 0) - 1;
+    if (next <= 0) inFlightEpochKeys.delete(key);
+    else inFlightEpochKeys.set(key, next);
+  };
+  const loadOrCreateLogoutHmacKey = () => {
+    if (routeMode !== "full" || opts.manageSessions === false || !cfg.dataDir) {
+      return crypto.randomBytes(32);
+    }
+    try {
+      const stateDir = path.join(cfg.dataDir, "state");
+      fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+      const keyPath = path.join(stateDir, "logout-hmac.key");
+      const st = fs.lstatSync(keyPath, { throwIfNoEntry: false });
+      if (st && st.isSymbolicLink()) {
+        throw new Error("Refusing symlinked logout-hmac.key");
+      }
+      if (st && st.isFile()) {
+        const existingHex = fs.readFileSync(keyPath, "utf8").trim();
+        if (/^[0-9a-f]{64}$/i.test(existingHex)) {
+          return Buffer.from(existingHex, "hex");
+        }
+      }
+      const generatedHex = crypto.randomBytes(32).toString("hex");
+      const tmpPath = path.join(stateDir, `.tmp-logout-hmac-${process.pid}-${crypto.randomBytes(6).toString("hex")}`);
+      const fd = fs.openSync(
+        tmpPath,
+        fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW || 0),
+        0o600,
+      );
+      try {
+        fs.writeSync(fd, `${generatedHex}\n`, null, "utf8");
+        try {
+          fs.fsyncSync(fd);
+        } catch {
+          // ignore unsupported fsync
+        }
+      } finally {
+        fs.closeSync(fd);
+      }
+      try {
+        fs.linkSync(tmpPath, keyPath);
+        try { fs.unlinkSync(tmpPath); } catch {}
+        return Buffer.from(generatedHex, "hex");
+      } catch (linkErr) {
+        if (linkErr?.code === "EEXIST") {
+          try { fs.unlinkSync(tmpPath); } catch {}
+          const winnerHex = fs.readFileSync(keyPath, "utf8").trim();
+          if (/^[0-9a-f]{64}$/i.test(winnerHex)) {
+            return Buffer.from(winnerHex, "hex");
+          }
+        }
+        if (linkErr?.code === "EXDEV" || linkErr?.code === "ENOSYS" || linkErr?.code === "EPERM") {
+          fs.renameSync(tmpPath, keyPath);
+          return Buffer.from(generatedHex, "hex");
+        }
+        try { fs.unlinkSync(tmpPath); } catch {}
+        throw linkErr;
+      }
+    } catch {
+      return crypto.randomBytes(32);
+    }
+  };
+  const logoutHmacKey = loadOrCreateLogoutHmacKey();
+  const signLogoutRetryToken = (targets) => {
+    if (!Array.isArray(targets) || targets.length === 0) return "";
+    const compact = targets
+      .slice(0, 8)
+      .map((t) => [String(t?.familyId || ""), String(t?.seedHash || "")])
+      .filter(([f, h]) => f || h);
+    if (compact.length === 0) return "";
+    const payloadObj = { v: 1, exp: Date.now() + LOGOUT_RETRY_TTL_MS, t: compact };
+    const b64 = Buffer.from(JSON.stringify(payloadObj), "utf8").toString("base64url");
+    const mac = crypto.createHmac("sha256", logoutHmacKey).update(`v1.${b64}`).digest("hex");
+    return `v1.${b64}.${mac}`;
+  };
+  const verifyLogoutRetryToken = (tok) => {
+    if (typeof tok !== "string" || !tok.startsWith("v1.") || tok.length > 4096) return null;
+    const parts = tok.split(".");
+    if (parts.length !== 3 || !parts[1] || !/^[0-9a-f]{64}$/i.test(parts[2])) return null;
+    const expectedMac = crypto.createHmac("sha256", logoutHmacKey).update(`v1.${parts[1]}`).digest("hex");
+    if (!timingSafeEqualStr(parts[2].toLowerCase(), expectedMac)) return null;
+    try {
+      const decoded = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
+      if (!decoded || decoded.v !== 1 || !Number.isFinite(decoded.exp) || decoded.exp <= Date.now()) return null;
+      if (!Array.isArray(decoded.t) || decoded.t.length === 0 || decoded.t.length > 8) return null;
+      const out = [];
+      for (const pair of decoded.t) {
+        if (!Array.isArray(pair) || pair.length !== 2) return null;
+        const fam = typeof pair[0] === "string" ? pair[0] : "";
+        const h = typeof pair[1] === "string" ? pair[1] : "";
+        if (!fam && !h) return null;
+        out.push({ familyId: fam, seedHash: h });
+      }
+      return out;
+    } catch {
+      return null;
+    }
+  };
+  const isNoSuchTableErr = (err) => /no such table/i.test(String(err?.message || err || ""));
+  const trackRuntimeRevoked = (set, value) => {
+    if (!value) return;
+    set.delete(value);
+    set.add(value);
+    if (set.size > MAX_RUNTIME_REVOKED_ENTRIES) {
+      const oldest = set.values().next().value;
+      if (oldest) set.delete(oldest);
+    }
+  };
+  const isSessionHashKnownInDb = (tokenHash) => {
+    if (!tokenHash) return false;
+    try {
+      const row = db.prepare(`SELECT 1 FROM ui_sessions WHERE token_hash = ? LIMIT 1`).get(tokenHash);
+      return Boolean(row);
+    } catch {
+      return false;
+    }
+  };
+  const isKnownSessionHash = (tokenHash) =>
+    Boolean(tokenHash && (sessionTokens.has(tokenHash) || runtimeRevokedHashes.has(tokenHash) || isSessionHashKnownInDb(tokenHash)));
+  const isFamilyRevokedInDb = (familyId, tokenHash = "") => {
+    if ((familyId && runtimeRevokedFamilies.has(familyId)) || (tokenHash && runtimeRevokedHashes.has(tokenHash))) {
+      return true;
+    }
+    if (!familyId && !tokenHash) return false;
+    try {
+      const row = db
+        .prepare(`SELECT 1 FROM ui_revoked_families WHERE family_id = ? OR family_id = ? LIMIT 1`)
+        .get(familyId || "", tokenHash || "");
+      return Boolean(row);
+    } catch (err) {
+      if (isNoSuchTableErr(err)) return false;
+      return true;
+    }
+  };
+  const isSessionHashActiveInDb = (tokenHash) => {
+    if (!tokenHash) return false;
+    if (runtimeRevokedHashes.has(tokenHash)) return false;
+    try {
+      const row = db.prepare(`SELECT expires_at, family_id FROM ui_sessions WHERE token_hash = ?`).get(tokenHash);
+      if (!row || row.expires_at <= Date.now()) return false;
+      if (isFamilyRevokedInDb(row.family_id || tokenHash, tokenHash)) return false;
+      return true;
+    } catch (err) {
+      if (isNoSuchTableErr(err)) return sessionTokens.has(tokenHash);
+      return false;
+    }
+  };
+  const pruneEpochMap = (map, nowMs = Date.now()) => {
+    for (const [k, rec] of map.entries()) {
+      if ((inFlightEpochKeys.get(k) || 0) > 0) continue;
+      if (!rec || typeof rec !== "object" || nowMs - Number(rec.updatedAt || 0) > LOGOUT_EPOCH_TTL_MS) {
+        map.delete(k);
+      }
+    }
+  };
+  const getEpochValue = (map, key, nowMs = Date.now()) => {
+    if (!key) return 0;
+    const rec = map.get(key);
+    if (!rec) return 0;
+    if ((inFlightEpochKeys.get(key) || 0) === 0 && nowMs - Number(rec.updatedAt || 0) > LOGOUT_EPOCH_TTL_MS) {
+      map.delete(key);
+      return 0;
+    }
+    return Number(rec.epoch || 0);
+  };
+  const bumpEpochMap = (map, key) => {
+    if (!key) return;
+    const nowMs = Date.now();
+    pruneEpochMap(map, nowMs);
+    const prev = map.get(key);
+    const next = (prev ? Number(prev.epoch || 0) : 0) + 1;
+    map.delete(key);
+    map.set(key, { epoch: next, updatedAt: nowMs });
+    if (map.size > MAX_LOGOUT_EPOCH_ENTRIES) {
+      for (const candKey of map.keys()) {
+        if ((inFlightEpochKeys.get(candKey) || 0) === 0 && candKey !== key) {
+          map.delete(candKey);
+          break;
+        }
+      }
+    }
+  };
+  const daemonChallengeSecret =
+    routeMode === "full" && opts.manageSessions !== false ? crypto.randomBytes(32).toString("hex") : "";
+  const loginFailures = new Map();
+  const deleteUiSession = (tokenHash) => {
+    try {
+      db.prepare(`DELETE FROM ui_sessions WHERE token_hash = ?`).run(tokenHash);
+    } catch {
+      // ignore DB closed/missing
+    }
+  };
+  const lookupSessionFamilyId = (tokenHash) => {
+    if (!tokenHash) return "";
+    try {
+      const row = db.prepare(`SELECT family_id FROM ui_sessions WHERE token_hash = ?`).get(tokenHash);
+      if (row?.family_id) return String(row.family_id);
+    } catch {
+      // ignore DB closed/missing
+    }
+    const memRec = sessionTokens.get(tokenHash);
+    if (memRec?.familyId) return memRec.familyId;
+    return "";
+  };
+  const persistUiSession = (tokenHash, user, expiresAt, familyId) => {
+    try {
+      db.prepare(
+        `INSERT INTO ui_sessions (token_hash, user, expires_at, family_id, created_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(token_hash) DO UPDATE SET user = excluded.user, expires_at = excluded.expires_at, family_id = excluded.family_id`,
+      ).run(tokenHash, user, expiresAt, familyId || tokenHash, new Date().toISOString());
+    } catch {
+      // ignore DB write issue
+    }
+  };
+  const revokeSessionFamily = (familyId, seedHash = "", { throwOnDbError = false, revokedOut = null } = {}) => {
+    const revoked = revokedOut || new Set();
+    const nowIso = new Date().toISOString();
+    if (seedHash) {
+      trackRuntimeRevoked(runtimeRevokedHashes, seedHash);
+      sessionTokens.delete(seedHash);
+      revoked.add(seedHash);
+    }
+    if (familyId) {
+      trackRuntimeRevoked(runtimeRevokedFamilies, familyId);
+      bumpEpochMap(familyLogoutEpoch, familyId);
+      for (const [h, rec] of [...sessionTokens.entries()]) {
+        if (rec?.familyId === familyId) {
+          trackRuntimeRevoked(runtimeRevokedHashes, h);
+          sessionTokens.delete(h);
+          revoked.add(h);
+        }
+      }
+    }
+    const persistRevokedFamilyMarkers = (propagate = false) => {
+      try {
+        if (familyId) {
+          db.prepare(
+            `INSERT INTO ui_revoked_families (family_id, revoked_at) VALUES (?, ?)
+             ON CONFLICT(family_id) DO UPDATE SET revoked_at = excluded.revoked_at`,
+          ).run(familyId, nowIso);
+        } else if (seedHash) {
+          db.prepare(
+            `INSERT INTO ui_revoked_families (family_id, revoked_at) VALUES (?, ?)
+             ON CONFLICT(family_id) DO UPDATE SET revoked_at = excluded.revoked_at`,
+          ).run(seedHash, nowIso);
+        }
+      } catch (revErr) {
+        if (propagate && !isNoSuchTableErr(revErr)) {
+          throw revErr;
+        }
+      }
+    };
+    try {
+      runInTx(db, () => {
+        if (familyId && seedHash) {
+          for (const r of db.prepare(`SELECT token_hash FROM ui_sessions WHERE family_id = ? OR token_hash = ?`).all(familyId, seedHash)) {
+            if (r?.token_hash) revoked.add(r.token_hash);
+          }
+          db.prepare(`DELETE FROM ui_sessions WHERE family_id = ? OR token_hash = ?`).run(familyId, seedHash);
+        } else if (familyId) {
+          for (const r of db.prepare(`SELECT token_hash FROM ui_sessions WHERE family_id = ?`).all(familyId)) {
+            if (r?.token_hash) revoked.add(r.token_hash);
+          }
+          db.prepare(`DELETE FROM ui_sessions WHERE family_id = ?`).run(familyId);
+        } else if (seedHash) {
+          db.prepare(`DELETE FROM ui_sessions WHERE token_hash = ?`).run(seedHash);
+        }
+        persistRevokedFamilyMarkers(throwOnDbError);
+      });
+    } catch (err) {
+      if (!throwOnDbError || isNoSuchTableErr(err)) {
+        persistRevokedFamilyMarkers(false);
+      }
+      if (throwOnDbError && !isNoSuchTableErr(err)) {
+        throw err;
+      }
+      // ignore DB closed/missing
+    }
+    return revoked;
+  };
+  const redactClip = (raw, maxLen = 2000) => {
+    const s = String(raw || "");
+    const masked = vault
+      ? vault.redactSearchQuery
+        ? String(vault.redactSearchQuery(s))
+        : String(vault.redactOutput(s))
+      : s;
+    return masked.slice(0, maxLen);
+  };
+  const authFingerprint = shaToken(
+    JSON.stringify({
+      requireAuth: Boolean(cfg.requireAuth),
+      user: cfg.uiUser || "",
+      passHash: cfg.uiPassword ? shaToken(cfg.uiPassword) : "",
+      apiHash: cfg.apiToken ? shaToken(cfg.apiToken) : "",
+    }),
+  );
+  if (routeMode === "full" && opts.manageSessions !== false) {
+    const nowMs = Date.now();
+    try {
+      const fpRow = db.prepare(`SELECT value FROM kv_meta WHERE key = 'ui_auth_fingerprint'`).get();
+      if (!cfg.requireAuth || !fpRow || fpRow.value !== authFingerprint) {
+        db.prepare(`DELETE FROM ui_sessions`).run();
+        db.prepare(
+          `INSERT INTO kv_meta (key, value, updated_at) VALUES ('ui_auth_fingerprint', ?, ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+        ).run(authFingerprint, new Date().toISOString());
+      } else {
+        try {
+          db.prepare(
+            `DELETE FROM ui_sessions
+             WHERE expires_at <= ?
+                OR family_id IN (SELECT family_id FROM ui_revoked_families)
+                OR token_hash IN (SELECT family_id FROM ui_revoked_families)`,
+          ).run(nowMs);
+        } catch {
+          db.prepare(`DELETE FROM ui_sessions WHERE expires_at <= ?`).run(nowMs);
+        }
+        for (const sRow of db.prepare(`SELECT token_hash, user, expires_at, family_id FROM ui_sessions WHERE expires_at > ?`).all(nowMs)) {
+          const fam = sRow.family_id || sRow.token_hash;
+          if (isFamilyRevokedInDb(fam, sRow.token_hash)) continue;
+          sessionTokens.set(sRow.token_hash, {
+            expiresAt: sRow.expires_at,
+            user: sRow.user,
+            familyId: fam,
+          });
+        }
+      }
+    } catch {
+      // ignore if partial test DB lacks ui_sessions
+    }
+  }
   const sseClients = new Set(); // Set<{ res, sessionHash: string }>
   const closeSseForHashes = (hashes) => {
     if (!hashes || hashes.size === 0) return;
@@ -131,19 +497,20 @@ export function createKernelApp(cfg, opts = {}) {
     }
   };
   const emitEvent = (type, payload) => {
-    const line = `event: ${type}\ndata: ${JSON.stringify(payload)}\n\n`;
-    const now = Date.now();
+    const safePayload = vault
+      ? type.startsWith("policy.")
+        ? vault.redactCaseInsensitive(payload)
+        : vault.redactOutput(payload)
+      : payload;
+    const line = `event: ${type}\ndata: ${JSON.stringify(safePayload)}\n\n`;
     for (const client of [...sseClients]) {
       const res = client.res;
-      if (client.sessionHash) {
-        const rec = sessionTokens.get(client.sessionHash);
-        if (!rec || rec.expiresAt <= now) {
-          sessionTokens.delete(client.sessionHash);
-          sseClients.delete(client);
-          try { res.end(); } catch { /* ignore */ }
-          try { res.destroy(); } catch { /* ignore */ }
-          continue;
-        }
+      if (client.sessionHash && !isSessionHashActiveInDb(client.sessionHash)) {
+        sessionTokens.delete(client.sessionHash);
+        sseClients.delete(client);
+        try { res.end(); } catch { /* ignore */ }
+        try { res.destroy(); } catch { /* ignore */ }
+        continue;
       }
       try {
         if (res.destroyed || res.writableEnded || res.writableLength > 256 * 1024) {
@@ -168,10 +535,16 @@ export function createKernelApp(cfg, opts = {}) {
     }
     if (expiredHashes.size > 0) {
       closeSseForHashes(expiredHashes);
+      try {
+        db.prepare(`DELETE FROM ui_sessions WHERE expires_at <= ?`).run(now);
+      } catch {
+        // ignore if DB closed
+      }
     }
     for (const client of [...sseClients]) {
       const res = client.res;
-      if (client.sessionHash && !sessionTokens.has(client.sessionHash)) {
+      if (client.sessionHash && !isSessionHashActiveInDb(client.sessionHash)) {
+        sessionTokens.delete(client.sessionHash);
         sseClients.delete(client);
         try { res.end(); } catch { /* ignore */ }
         try { res.destroy(); } catch { /* ignore */ }
@@ -261,6 +634,58 @@ export function createKernelApp(cfg, opts = {}) {
   server.headersTimeout = 10000;
   server.keepAliveTimeout = 5000;
 
+  const ipcSocketEnabled =
+    routeMode === "full" &&
+    opts.manageSessions !== false &&
+    opts.enableIpcSocket !== false &&
+    Boolean(cfg.ipcSocketPath);
+  let activeIpcSocketPath = "";
+  const ipcServer = ipcSocketEnabled
+    ? http.createServer((req, res) => {
+        handleHttp(req, res).catch((err) => {
+          if (!res.headersSent) {
+            const status = err?.statusCode && Number.isInteger(err.statusCode) ? err.statusCode : 500;
+            const rawErr = err?.message || "Request error";
+            const safeDetail = String(vault ? vault.redactOutput(String(rawErr)) : rawErr);
+            const msg = status >= 500 ? "Internal server error" : safeDetail;
+            if (status >= 500) {
+              console.error(`[mybee-ipc] HTTP 500:`, safeDetail);
+            }
+            writeJson(res, status, { ok: false, error: msg });
+          }
+        });
+      })
+    : null;
+  if (ipcServer) {
+    ipcServer.requestTimeout = 150000;
+    ipcServer.headersTimeout = 10000;
+    ipcServer.keepAliveTimeout = 5000;
+  }
+  const isLocalTrustedTransport = (req) =>
+    Boolean(isLoopbackSocket(req.socket?.remoteAddress) || (ipcServer && req.socket?.server === ipcServer));
+
+  async function readAuthedJson(req, optional = false) {
+    const body = optional ? await readOptionalJsonObject(req) : await readJsonObject(req);
+    if (cfg.requireAuth) {
+      const stillAuthed = checkOperatorAuth(
+        req,
+        cfg,
+        sessionTokens,
+        (expiredHash) => {
+          deleteUiSession(expiredHash);
+          closeSseForHashes(new Set([expiredHash]));
+        },
+        db,
+        runtimeRevokedHashes,
+        runtimeRevokedFamilies,
+      );
+      if (!stillAuthed) {
+        throw httpError(401, "Session or credentials revoked while receiving request.");
+      }
+    }
+    return body;
+  }
+
   async function handleHttp(req, res) {
     const rawUrl = req.url || "/";
     if (rawUrl.includes("\0") || rawUrl.includes("\\") || rawUrl.startsWith("//") || rawUrl.includes("/../") || rawUrl.endsWith("/..")) {
@@ -277,9 +702,31 @@ export function createKernelApp(cfg, opts = {}) {
       return writeJson(res, 400, { ok: false, error: "Duplicate slash in URL path" });
     }
 
-    // 1. Minimal healthz (zero sensitive info)
+    // 1. Minimal healthz (zero sensitive info; loopback/IPC authenticated HMAC instance proof + bound TCP port)
     if ((req.method === "GET" || req.method === "HEAD") && pathname === "/healthz") {
-      return writeJson(res, 200, { ok: true, service: "mybee" }, req.method === "HEAD");
+      const expectedInst = String(req.headers["x-mybee-expected-instance"] || "").trim();
+      const challenge = String(req.headers["x-mybee-challenge"] || "").trim();
+      const extraHealthHeaders = {};
+      if (isLocalTrustedTransport(req)) {
+        extraHealthHeaders["X-MyBee-Listen-Port"] = String(listenPort);
+        if (expectedInst) {
+          const isMatch = expectedInst === dbInstanceId;
+          extraHealthHeaders["X-MyBee-Instance-Match"] = isMatch ? "1" : "0";
+          if (isMatch && daemonChallengeSecret && /^[0-9a-f]{16,128}$/i.test(challenge)) {
+            extraHealthHeaders["X-MyBee-Instance-Proof"] = crypto
+              .createHmac("sha256", daemonChallengeSecret)
+              .update(`${dbInstanceId}:${challenge}`)
+              .digest("hex");
+            if (ipcServer && req.socket?.server === ipcServer && activeIpcSocketPath) {
+              extraHealthHeaders["X-MyBee-Ipc-Proof"] = crypto
+                .createHmac("sha256", daemonChallengeSecret)
+                .update(`ipc:${dbInstanceId}:${challenge}:${activeIpcSocketPath}`)
+                .digest("hex");
+            }
+          }
+        }
+      }
+      return writeJson(res, 200, { ok: true, service: "mybee" }, req.method === "HEAD", extraHealthHeaders);
     }
 
     // 2. Enforce Origin & CSRF rules globally before auth/routes
@@ -300,8 +747,17 @@ export function createKernelApp(cfg, opts = {}) {
       if (!mcpCheck.ok) return;
       const auth = broker.authenticateRunToken(String(req.headers.authorization || ""));
       if (!auth) return writeJson(res, 401, { error: "Invalid or expired run token" });
-      return dispatchJsonRpcHttp(req, res, (body) =>
-        broker.handleMcpRequest(auth.sess, body, { protocolVersion: mcpCheck.protocolVersion }),
+      return dispatchJsonRpcHttp(
+        req,
+        res,
+        () => {
+          const liveAuth = broker.authenticateRunToken(String(req.headers.authorization || ""));
+          if (!liveAuth || liveAuth.sess.halted) {
+            return { __unauthorized: true };
+          }
+          return liveAuth.sess;
+        },
+        (body, liveSess) => broker.handleMcpRequest(liveSess, body, { protocolVersion: mcpCheck.protocolVersion }),
       );
     }
 
@@ -338,6 +794,7 @@ export function createKernelApp(cfg, opts = {}) {
           adapterRegistry,
           listenPort,
           extHubPort: extHubListenPort,
+          onEvent: emitEvent,
           protocolVersion: mcpCheck.protocolVersion,
         }),
       );
@@ -363,70 +820,284 @@ export function createKernelApp(cfg, opts = {}) {
       const enabledBots = bots.filter((b) => b.enabled && !b.killed);
       const targetId = body.botId ? String(body.botId).trim() : enabledBots[0]?.id;
       if (!targetId) return writeJson(res, 409, { ok: false, error: "No enabled bot available for gateway ingress" });
+      const senderSafe = redactClip(senderId, 120);
       const run = await scheduler.runBot(targetId, {
         triggerType: `gateway:${channel}`,
         dryRun: Boolean(body.dryRun),
-        userInstruction: `[${channel}:${senderId}] ${text.slice(0, 2000)}`,
+        userInstruction: redactClip(`[${channel}:${senderSafe}] ${text}`, 2000),
       });
       return writeJson(res, 200, { ok: true, run });
     }
 
     // 6. Auth session login/logout & Protected REST API + SSE (/api/* and /events)
+    const getAuthRateLimit = (clientIp) => {
+      const nowMs = Date.now();
+      const windowStart = nowMs - 300_000;
+      const recentFails = (loginFailures.get(clientIp) || []).filter((ts) => ts > windowStart);
+      if (recentFails.length >= 20) {
+        loginFailures.set(clientIp, recentFails);
+        const retryAfterSec = Math.max(1, Math.ceil((recentFails[0] + 300_000 - nowMs) / 1000));
+        return { blocked: true, recentFails, retryAfterSec, nowMs };
+      }
+      return { blocked: false, recentFails, retryAfterSec: 0, nowMs };
+    };
+    const recordAuthFailure = (clientIp, recentFails, nowMs) => {
+      recentFails.push(nowMs);
+      loginFailures.set(clientIp, recentFails);
+    };
+
+    const buildClearSessionCookieHeaders = () => ({
+      "Set-Cookie": `${SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${isHttpsRequest(req, cfg) ? "; Secure" : ""}`,
+    });
+    const hasValidSessionCookie = () => {
+      const cookieTok = parseCookieValue(req.headers.cookie, SESSION_COOKIE_NAME);
+      if (!cookieTok) return false;
+      return isSessionHashActiveInDb(shaToken(cookieTok));
+    };
+    const getInvalidCookieClearHeaders = () =>
+      hasCookieName(req.headers.cookie, SESSION_COOKIE_NAME) && !hasValidSessionCookie()
+        ? buildClearSessionCookieHeaders()
+        : null;
+
     if (req.method === "POST" && pathname === "/api/auth/login") {
-      if (!checkDirectCredentials(req, cfg)) {
-        return writeJson(res, 401, { ok: false, error: "Invalid credentials" });
+      if (!cfg.requireAuth) {
+        return writeJson(res, 200, { ok: true, sessionToken: null, expiresAt: 0, user: cfg.uiUser, remember: false });
       }
-      const body = await readOptionalJsonObject(req);
-      const remember = Boolean(body?.remember);
-      const cookieDays = Math.max(1, Math.min(30, Number(cfg.sessionCookieDays || 14)));
-      const ttlMs = remember ? cookieDays * 86400 * 1000 : SESSION_TTL_MS;
-      const sessionToken = `ak_sess_${crypto.randomBytes(24).toString("hex")}`;
-      const expiresAt = Date.now() + ttlMs;
-      sessionTokens.set(shaToken(sessionToken), { expiresAt, user: cfg.uiUser });
-      const extraHeaders = {};
-      if (remember) {
-        const isSecure =
-          String(req.headers["x-forwarded-proto"] || "").toLowerCase() === "https" ||
-          String(cfg.publicUrl || "").startsWith("https://");
-        extraHeaders["Set-Cookie"] = `${SESSION_COOKIE_NAME}=${encodeURIComponent(sessionToken)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${cookieDays * 86400}${isSecure ? "; Secure" : ""}`;
+      const clientIp = String(req.socket?.remoteAddress || "unknown");
+      const existingCookieTok = parseCookieValue(req.headers.cookie, SESSION_COOKIE_NAME);
+      const existingCookieHash = existingCookieTok ? shaToken(existingCookieTok) : "";
+      const existingCookieRec =
+        existingCookieHash && isSessionHashActiveInDb(existingCookieHash)
+          ? sessionTokens.get(existingCookieHash) || { familyId: lookupSessionFamilyId(existingCookieHash), expiresAt: Date.now() + 1 }
+          : null;
+      const activeFamilyId =
+        existingCookieRec && existingCookieRec.expiresAt > Date.now()
+          ? existingCookieRec.familyId || existingCookieHash
+          : "";
+      const directCallerKey = !activeFamilyId
+        ? `${shaToken(req.headers.authorization || "")}|${clientIp}`
+        : "";
+      retainEpochKey(directCallerKey);
+      retainEpochKey(activeFamilyId);
+      try {
+        const startDirectEpoch = directCallerKey ? getEpochValue(directLogoutEpoch, directCallerKey) : 0;
+        const startFamilyEpoch = activeFamilyId ? getEpochValue(familyLogoutEpoch, activeFamilyId) : 0;
+        const rl = getAuthRateLimit(clientIp);
+        if (rl.blocked) {
+          return writeJson(res, 429, { ok: false, error: "Too many failed login attempts. Try again later." }, false, {
+            "Retry-After": String(rl.retryAfterSec),
+            ...(getInvalidCookieClearHeaders() || {}),
+          });
+        }
+        if (!checkDirectCredentials(req, cfg)) {
+          recordAuthFailure(clientIp, rl.recentFails, rl.nowMs);
+          return writeJson(res, 401, { ok: false, error: "Invalid credentials" }, false, getInvalidCookieClearHeaders());
+        }
+        loginFailures.delete(clientIp);
+        const body = await readOptionalJsonObject(req);
+        if (
+          (directCallerKey && getEpochValue(directLogoutEpoch, directCallerKey) !== startDirectEpoch) ||
+          (activeFamilyId && getEpochValue(familyLogoutEpoch, activeFamilyId) !== startFamilyEpoch)
+        ) {
+          return writeJson(
+            res,
+            409,
+            { ok: false, error: "Logout occurred during login; retry signing in.", code: "LOGOUT_CONFLICT" },
+            false,
+            getInvalidCookieClearHeaders(),
+          );
+        }
+        const remember = body?.remember === true;
+        const cookieDays = Math.max(1, Math.min(30, Number(cfg.sessionCookieDays || 14)));
+        const ttlMs = remember ? cookieDays * 86400 * 1000 : SESSION_TTL_MS;
+        const sessionToken = `ak_sess_${crypto.randomBytes(24).toString("hex")}`;
+        const expiresAt = Date.now() + ttlMs;
+        const tokHash = shaToken(sessionToken);
+        const familyId = activeFamilyId || crypto.randomBytes(16).toString("hex");
+        if (sessionTokens.size > 1000) {
+          const nowPrune = Date.now();
+          for (const [k, rec] of sessionTokens.entries()) {
+            if (!rec || rec.expiresAt <= nowPrune) sessionTokens.delete(k);
+          }
+        }
+        sessionTokens.set(tokHash, { expiresAt, user: cfg.uiUser, familyId });
+        persistUiSession(tokHash, cfg.uiUser, expiresAt, familyId);
+        const extraHeaders = !remember ? { ...(getInvalidCookieClearHeaders() || {}) } : {};
+        if (remember) {
+          const isSecure = isHttpsRequest(req, cfg);
+          extraHeaders["Set-Cookie"] = `${SESSION_COOKIE_NAME}=${encodeURIComponent(sessionToken)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${cookieDays * 86400}${isSecure ? "; Secure" : ""}`;
+        }
+        return writeJson(
+          res,
+          200,
+          { ok: true, sessionToken: remember ? null : sessionToken, expiresAt, user: cfg.uiUser, remember },
+          false,
+          extraHeaders,
+        );
+      } finally {
+        releaseEpochKey(directCallerKey);
+        releaseEpochKey(activeFamilyId);
       }
-      return writeJson(
-        res,
-        200,
-        { ok: true, sessionToken: remember ? null : sessionToken, expiresAt, user: cfg.uiUser, remember },
-        false,
-        extraHeaders,
-      );
     }
     if (req.method === "POST" && pathname === "/api/auth/logout") {
+      const callerAuth = checkOperatorAuth(
+        req,
+        cfg,
+        sessionTokens,
+        (expiredHash) => {
+          deleteUiSession(expiredHash);
+          closeSseForHashes(new Set([expiredHash]));
+        },
+        db,
+        runtimeRevokedHashes,
+        runtimeRevokedFamilies,
+      );
+      const logoutBody = await readOptionalJsonObject(req);
+      const clientIp = String(req.socket?.remoteAddress || "unknown");
+      if (cfg.requireAuth && callerAuth && req.headers.authorization) {
+        bumpEpochMap(directLogoutEpoch, `${shaToken(req.headers.authorization)}|${clientIp}`);
+      }
       const revokedHashes = new Set();
-      const tok = extractBearerToken(req.headers.authorization);
-      if (tok) {
-        const h = shaToken(tok);
-        sessionTokens.delete(h);
-        revokedHashes.add(h);
+      let dbRevokeError = null;
+      const failedTargets = [];
+      const addFailedTarget = (fam, seedHash) => {
+        if (!fam && !seedHash) return;
+        const key = `${fam || ""}\0${seedHash || ""}`;
+        if (!failedTargets.some((t) => `${t.familyId || ""}\0${t.seedHash || ""}` === key)) {
+          failedTargets.push({ familyId: fam || "", seedHash: seedHash || "" });
+        }
+      };
+      const nowPendingMs = Date.now();
+      for (const [rk, rv] of pendingDbRevocations.entries()) {
+        if (!rv || nowPendingMs - Number(rv.createdAt || 0) > PENDING_DB_REVOCATION_TTL_MS) {
+          pendingDbRevocations.delete(rk);
+        }
       }
-      const cookieTok = parseCookieValue(req.headers.cookie, SESSION_COOKIE_NAME);
-      if (cookieTok) {
-        const h = shaToken(cookieTok);
-        sessionTokens.delete(h);
-        revokedHashes.add(h);
+      const incomingRetryToken = typeof logoutBody?.logoutRetryToken === "string" ? logoutBody.logoutRetryToken.trim() : "";
+      const incomingRetryHash = incomingRetryToken ? shaToken(incomingRetryToken) : "";
+      const pendingRec = incomingRetryHash ? pendingDbRevocations.get(incomingRetryHash) : null;
+      const verifiedRetryTargets = pendingRec?.targets
+        ? pendingRec.targets
+        : incomingRetryToken
+          ? verifyLogoutRetryToken(incomingRetryToken)
+          : null;
+      const invalidRetryTokenSupplied = Boolean(incomingRetryToken && !verifiedRetryTargets);
+      if (verifiedRetryTargets) {
+        for (const tgt of verifiedRetryTargets) {
+          try {
+            revokeSessionFamily(tgt.familyId, tgt.seedHash, { throwOnDbError: true, revokedOut: revokedHashes });
+          } catch (err) {
+            dbRevokeError = err;
+            addFailedTarget(tgt.familyId, tgt.seedHash);
+          }
+        }
       }
+      const revokeToken = (rawTok) => {
+        if (!rawTok) return;
+        const h = shaToken(rawTok);
+        if (!isKnownSessionHash(h)) return;
+        const fam = lookupSessionFamilyId(h);
+        try {
+          revokeSessionFamily(fam, h, { throwOnDbError: true, revokedOut: revokedHashes });
+        } catch (err) {
+          dbRevokeError = err;
+          addFailedTarget(fam, h);
+        }
+      };
+      revokeToken(extractBearerToken(req.headers.authorization));
+      revokeToken(parseCookieValue(req.headers.cookie, SESSION_COOKIE_NAME));
       closeSseForHashes(revokedHashes);
-      const isSecure =
-        String(req.headers["x-forwarded-proto"] || "").toLowerCase() === "https" ||
-        String(cfg.publicUrl || "").startsWith("https://");
-      return writeJson(res, 200, { ok: true }, false, {
-        "Set-Cookie": `${SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${isSecure ? "; Secure" : ""}`,
-      });
+      if (dbRevokeError) {
+        let retryTokOut = "";
+        if (failedTargets.length > 0) {
+          retryTokOut = signLogoutRetryToken(failedTargets);
+          const retryTokHash = retryTokOut ? shaToken(retryTokOut) : "";
+          if (retryTokHash) {
+            pendingDbRevocations.delete(retryTokHash);
+            pendingDbRevocations.set(retryTokHash, { targets: failedTargets, createdAt: Date.now() });
+            if (pendingDbRevocations.size > MAX_PENDING_DB_REVOCATIONS) {
+              const oldestKey = pendingDbRevocations.keys().next().value;
+              if (oldestKey) pendingDbRevocations.delete(oldestKey);
+            }
+          }
+        }
+        return writeJson(
+          res,
+          503,
+          {
+            ok: false,
+            error: "Failed to persist session revocation; retry logout.",
+            ...(retryTokOut ? { logoutRetryToken: retryTokOut } : {}),
+          },
+          false,
+          buildClearSessionCookieHeaders(),
+        );
+      }
+      if (invalidRetryTokenSupplied) {
+        return writeJson(
+          res,
+          400,
+          { ok: false, error: "Invalid or expired logoutRetryToken." },
+          false,
+          buildClearSessionCookieHeaders(),
+        );
+      }
+      if (incomingRetryHash) {
+        pendingDbRevocations.delete(incomingRetryHash);
+      }
+      return writeJson(res, 200, { ok: true }, false, buildClearSessionCookieHeaders());
     }
 
     if (pathname === "/events" || pathname.startsWith("/api/")) {
-      const authState = checkOperatorAuth(req, cfg, sessionTokens, (expiredHash) =>
-        closeSseForHashes(new Set([expiredHash])),
+      const hasSessionCookie = hasCookieName(req.headers.cookie, SESSION_COOKIE_NAME);
+      const hasExplicitCredHeader = Boolean(req.headers.authorization) || hasSessionCookie;
+      const clearInvalidCookieHeaders = getInvalidCookieClearHeaders();
+      const clientIp = String(req.socket?.remoteAddress || "unknown");
+      if (hasExplicitCredHeader && cfg.requireAuth) {
+        const rl = getAuthRateLimit(clientIp);
+        if (rl.blocked) {
+          return writeJson(res, 429, { ok: false, error: "Too many failed authentication attempts. Try again later." }, false, {
+            "Retry-After": String(rl.retryAfterSec),
+            ...(clearInvalidCookieHeaders || {}),
+          });
+        }
+      }
+      const authState = checkOperatorAuth(
+        req,
+        cfg,
+        sessionTokens,
+        (expiredHash) => {
+          deleteUiSession(expiredHash);
+          closeSseForHashes(new Set([expiredHash]));
+        },
+        db,
+        runtimeRevokedHashes,
+        runtimeRevokedFamilies,
       );
       if (!authState) {
-        return writeJson(res, 401, { ok: false, error: "Authentication required" });
+        if (hasExplicitCredHeader && cfg.requireAuth) {
+          const rl = getAuthRateLimit(clientIp);
+          recordAuthFailure(clientIp, rl.recentFails, rl.nowMs);
+        }
+        return writeJson(
+          res,
+          401,
+          { ok: false, error: "Authentication required" },
+          false,
+          clearInvalidCookieHeaders,
+        );
+      }
+      if (hasExplicitCredHeader) {
+        loginFailures.delete(clientIp);
+      }
+      res.setHeader("X-MyBee-Instance", dbInstanceId);
+      const expectedInst = String(req.headers["x-mybee-expected-instance"] || "").trim();
+      if (expectedInst && expectedInst !== dbInstanceId) {
+        return writeJson(res, 409, {
+          ok: false,
+          error: "Daemon instance mismatch (different MYBEE_DATA_DIR/DB).",
+          code: "INSTANCE_MISMATCH",
+        });
       }
 
       if (req.method === "GET" && pathname === "/events") {
@@ -450,7 +1121,7 @@ export function createKernelApp(cfg, opts = {}) {
       }
 
       if (req.method === "GET" && pathname === "/api/overview") {
-        return writeJson(res, 200, await buildOverview({ db, cfg, broker, adapterRegistry, gma, listenPort, extHubPort: extHubListenPort }));
+        return writeJson(res, 200, await buildOverview({ db, cfg, broker, adapterRegistry, gma, vault, listenPort, extHubPort: extHubListenPort }));
       }
 
       if (req.method === "GET" && pathname === "/api/adapters") {
@@ -478,13 +1149,13 @@ export function createKernelApp(cfg, opts = {}) {
       }
 
       if (req.method === "POST" && pathname === "/api/kill-all") {
-        await readJsonObject(req);
-        const killed = await scheduler.killAllBots("ui");
+        const body = await readAuthedJson(req, true);
+        const killed = await scheduler.killAllBots("ui", body?.reason ? String(body.reason) : "");
         return writeJson(res, 200, { ok: true, ...killed });
       }
 
       if (req.method === "POST" && pathname === "/api/revive-all") {
-        await readJsonObject(req);
+        await readAuthedJson(req);
         const revived = scheduler.reviveAllBots("ui");
         return writeJson(res, 200, { ok: true, ...revived });
       }
@@ -506,9 +1177,11 @@ export function createKernelApp(cfg, opts = {}) {
 
       const approveMatch = pathname.match(/^\/api\/tickets\/([^/]+)\/approve$/);
       if (req.method === "POST" && approveMatch) {
-        const body = await readJsonObject(req);
+        const body = await readAuthedJson(req);
         const ticket = await broker.approveTicket(decodeParam(approveMatch[1]), {
           editedPayload: body.editedPayload,
+          editedPatch: body.editedPatch,
+          resetEdit: body.resetEdit === true,
           delayMs: body.delayMs,
           expectedVersion: body.expectedVersion,
           promoteCondition: body.promoteCondition,
@@ -521,17 +1194,20 @@ export function createKernelApp(cfg, opts = {}) {
 
       const cancelMatch = pathname.match(/^\/api\/tickets\/([^/]+)\/cancel-countdown$/);
       if (req.method === "POST" && cancelMatch) {
-        await readJsonObject(req);
-        const ticket = broker.cancelCountdown(decodeParam(cancelMatch[1]));
+        const body = await readAuthedJson(req, true);
+        const ticket = broker.cancelCountdown(decodeParam(cancelMatch[1]), {
+          expectedVersion: body?.expectedVersion,
+        });
         return writeJson(res, 200, { ok: true, ticket });
       }
 
       const rejectMatch = pathname.match(/^\/api\/tickets\/([^/]+)\/reject$/);
       if (req.method === "POST" && rejectMatch) {
-        const body = await readJsonObject(req);
+        const body = await readAuthedJson(req);
         const resObj = broker.rejectTicket(decodeParam(rejectMatch[1]), {
           reason: body.reason || "",
           actor: "ui",
+          expectedVersion: body.expectedVersion,
         });
         return writeJson(res, 200, { ok: true, ...resObj });
       }
@@ -615,21 +1291,28 @@ export function createKernelApp(cfg, opts = {}) {
 
       const undoMatch = pathname.match(/^\/api\/undo\/([^/]+)$/);
       if (req.method === "POST" && undoMatch) {
-        await readJsonObject(req);
+        await readAuthedJson(req);
         const result = await broker.revertUndo(decodeParam(undoMatch[1]));
         return writeJson(res, 200, { ok: true, ...result });
       }
 
       if (req.method === "GET" && pathname === "/api/bots") {
         const bots = enrichBotsForUi(db, listBots(db), registry, vault);
-        return writeJson(res, 200, { ok: true, bots, capabilities: listCapabilitiesSummary(registry), policyRules: listPolicyRules(db) });
+        return writeJson(res, 200, {
+          ok: true,
+          bots,
+          capabilities: listCapabilitiesSummary(registry),
+          policyRules: vault.redactCaseInsensitive(listPolicyRules(db)),
+        });
       }
 
       const botCapMatch = pathname.match(/^\/api\/bots\/([^/]+)\/capability-level$/);
       if (req.method === "POST" && botCapMatch) {
-        const body = await readJsonObject(req);
+        const body = await readAuthedJson(req);
+        const botId = decodeParam(botCapMatch[1]);
+        assertLocalMutableBot(db, botId);
         const resCap = updateBotCapabilityLevel(db, {
-          botId: decodeParam(botCapMatch[1]),
+          botId,
           capability: String(body.capability || ""),
           level: String(body.level || ""),
           registry,
@@ -641,61 +1324,91 @@ export function createKernelApp(cfg, opts = {}) {
 
       const botRunMatch = pathname.match(/^\/api\/bots\/([^/]+)\/(run|dry-run)$/);
       if (req.method === "POST" && botRunMatch) {
-        const body = await readJsonObject(req);
+        const body = await readAuthedJson(req);
         const botId = decodeParam(botRunMatch[1]);
+        assertLocalMutableBot(db, botId);
         const isDry = botRunMatch[2] === "dry-run" || Boolean(body.dryRun);
         const run = await scheduler.runBot(botId, {
           triggerType: "manual",
           dryRun: isDry,
-          userInstruction: body.instruction ? String(body.instruction).slice(0, 2000) : undefined,
+          userInstruction: body.instruction ? redactClip(body.instruction, 2000) : undefined,
         });
         return writeJson(res, 200, { ok: true, run });
       }
 
       const botStateMatch = pathname.match(/^\/api\/bots\/([^/]+)\/(toggle|kill|revive)$/);
       if (req.method === "POST" && botStateMatch) {
-        const body = await readJsonObject(req);
+        const body = await readAuthedJson(req);
         const botId = decodeParam(botStateMatch[1]);
+        assertLocalMutableBot(db, botId);
         const action = botStateMatch[2];
+        const allowedKeys =
+          action === "kill" ? new Set() : action === "revive" ? new Set(["enabled"]) : new Set(["enabled", "killed"]);
+        for (const k of Object.keys(body)) {
+          if (!allowedKeys.has(k)) {
+            throw httpError(400, `Unexpected field '${k}' for bot ${action}.`);
+          }
+        }
+        if (action === "revive") {
+          if (body.enabled !== undefined && typeof body.enabled !== "boolean") {
+            throw httpError(400, "Field 'enabled' must be a boolean.");
+          }
+        } else if (action === "toggle") {
+          if (body.enabled === undefined && body.killed === undefined) {
+            throw httpError(400, "Toggle requires boolean 'enabled' or 'killed'.");
+          }
+          if (body.enabled !== undefined && typeof body.enabled !== "boolean") {
+            throw httpError(400, "Field 'enabled' must be a boolean.");
+          }
+          if (body.killed !== undefined && typeof body.killed !== "boolean") {
+            throw httpError(400, "Field 'killed' must be a boolean.");
+          }
+        }
         const bot = action === "kill"
           ? scheduler.setBotState(botId, { killed: true, enabled: false })
           : action === "revive"
-            ? scheduler.setBotState(botId, { killed: false, enabled: body.enabled !== undefined ? Boolean(body.enabled) : true })
-            : scheduler.setBotState(botId, { enabled: Boolean(body.enabled), killed: body.killed });
+            ? scheduler.setBotState(botId, { killed: false, enabled: body.enabled !== undefined ? body.enabled : true })
+            : scheduler.setBotState(botId, {
+                ...(body.enabled !== undefined ? { enabled: body.enabled } : {}),
+                ...(body.killed !== undefined ? { killed: body.killed } : {}),
+              });
         return writeJson(res, 200, { ok: true, bot });
       }
 
       if (req.method === "GET" && pathname === "/api/policy/rules") {
-        return writeJson(res, 200, { ok: true, rules: listPolicyRules(db) });
+        return writeJson(res, 200, { ok: true, rules: vault.redactCaseInsensitive(listPolicyRules(db)) });
       }
 
       const policyRevokeMatch = pathname.match(/^\/api\/policy\/rules\/([^/]+)$/);
       if (req.method === "DELETE" && policyRevokeMatch) {
-        const revoked = revokePolicyRule(db, decodeParam(policyRevokeMatch[1]), "ui");
+        const revoked = vault.redactCaseInsensitive(revokePolicyRule(db, decodeParam(policyRevokeMatch[1]), "ui"));
         emitEvent("policy.updated", revoked);
         return writeJson(res, 200, { ok: true, revoked });
       }
 
       if (req.method === "POST" && pathname === "/api/policy/revoke-all") {
-        await readJsonObject(req);
+        await readAuthedJson(req);
         const resRevoke = revokeAllPolicyRules(db, "ui");
         emitEvent("policy.updated", { revokedAll: true, ...resRevoke });
         return writeJson(res, 200, { ok: true, ...resRevoke });
       }
 
       if (req.method === "POST" && pathname === "/api/policy/promote") {
-        const body = await readJsonObject(req);
+        const body = await readAuthedJson(req);
         const cap = registry.get(body.capability);
         if (!cap) return writeJson(res, 404, { ok: false, error: `Unknown capability: ${body.capability}` });
-        const rule = promoteTrustRule(db, {
-          botId: String(body.botId || ""),
-          capability: String(body.capability),
-          condition: body.condition,
-          ticketId: body.ticketId || null,
-          capabilityMeta: cap,
-          expiresInDays: body.expiresInDays,
-          expiresInHours: body.expiresInHours ?? body.promoteHours,
-        });
+        const rule = vault.redactCaseInsensitive(
+          promoteTrustRule(db, {
+            botId: String(body.botId || ""),
+            capability: String(body.capability),
+            condition: body.condition,
+            ticketId: body.ticketId || null,
+            capabilityMeta: cap,
+            expiresInDays: body.expiresInDays,
+            expiresInHours: body.expiresInHours ?? body.promoteHours,
+            requireBotExists: true,
+          }),
+        );
         emitEvent("policy.updated", rule);
         return writeJson(res, 200, { ok: true, rule });
       }
@@ -714,6 +1427,8 @@ export function createKernelApp(cfg, opts = {}) {
         const allConflicts = gma.listConflicts({ scope });
         const lastAutoLearned = gma.getLastAutoLearned();
         const memCounts = buildMemoryCounts(db, allConflicts.length);
+        const remoteDefaultStatus = cfg.gmaUrl && cfg.gmaToken ? "ok" : "disabled";
+        const safeMem = (v) => gma.redactMemoriesForDisplay(v);
 
         if (state === "conflict") {
           const conflictIds = new Set();
@@ -723,18 +1438,19 @@ export function createKernelApp(cfg, opts = {}) {
           }
           const conflictMemories = [...conflictIds]
             .map((id) => gma.getMemory(id))
-            .filter((m) => m && (!q || `${m.text}\n${m.condition || ""}`.toLowerCase().includes(q.toLowerCase())));
+            .filter((m) => m && (!q || `${m.text}\n${m.condition || ""}\n${m.scope || ""}`.toLowerCase().includes(q.toLowerCase())));
           const page = conflictMemories.slice(offset, offset + limit);
           return writeJson(res, 200, {
             ok: true,
             mode: "conflict",
-            memories: page,
+            memories: safeMem(page),
             total: conflictMemories.length,
             limit,
             offset,
             truncated: offset + page.length < conflictMemories.length,
-            conflicts: allConflicts,
-            lastAutoLearned,
+            conflicts: safeMem(allConflicts),
+            remoteStatus: remoteDefaultStatus,
+            lastAutoLearned: safeMem(lastAutoLearned),
             counts: memCounts,
           });
         }
@@ -751,14 +1467,14 @@ export function createKernelApp(cfg, opts = {}) {
           return writeJson(res, 200, {
             ok: true,
             mode: "recall",
-            memories: rec.items,
+            memories: safeMem(rec.items),
             total: rec.items.length,
             limit: 25,
             offset: 0,
             truncated: false,
-            conflicts: allConflicts.length > 0 ? allConflicts : rec.conflicts,
+            conflicts: safeMem(allConflicts.length > 0 ? allConflicts : rec.conflicts),
             remoteStatus: rec.remoteStatus,
-            lastAutoLearned,
+            lastAutoLearned: safeMem(lastAutoLearned),
             counts: memCounts,
           });
         }
@@ -767,72 +1483,115 @@ export function createKernelApp(cfg, opts = {}) {
         return writeJson(res, 200, {
           ok: true,
           mode: "list",
-          memories,
+          memories: safeMem(memories),
           total,
           limit,
           offset,
           truncated: offset + memories.length < total,
-          conflicts: allConflicts,
-          lastAutoLearned,
+          conflicts: safeMem(allConflicts),
+          remoteStatus: remoteDefaultStatus,
+          lastAutoLearned: safeMem(lastAutoLearned),
           counts: memCounts,
         });
       }
       if (req.method === "POST" && pathname === "/api/memory/record") {
-        const body = await readJsonObject(req);
-        const text = String(body.text || "").trim();
+        const body = await readAuthedJson(req);
+        if (typeof body.text !== "string") return writeJson(res, 400, { ok: false, error: "text must be a string" });
+        if (body.condition !== undefined && body.condition !== null && typeof body.condition !== "string") {
+          return writeJson(res, 400, { ok: false, error: "condition must be a string" });
+        }
+        const text = body.text.trim();
         if (!text) return writeJson(res, 400, { ok: false, error: "text is required" });
-        const rec = gma.record({
-          scope: String(body.scope || "global"),
-          kind: String(body.kind || "rule"),
-          text,
-          condition: String(body.condition || ""),
-          source: "ui",
-          actor: "human",
-        });
+        const rec = gma.redactMemoriesForDisplay(
+          gma.record({
+            scope: String(body.scope || "global"),
+            kind: String(body.kind || "rule"),
+            text,
+            condition: body.condition ? body.condition : "",
+            source: "ui",
+            actor: "human",
+          }),
+        );
         emitEvent("memory.updated", rec);
         return writeJson(res, 200, { ok: true, record: rec });
       }
       if (req.method === "POST" && pathname === "/api/memory/adopt") {
-        const body = await readJsonObject(req);
+        const body = await readAuthedJson(req);
         if (!body.id) return writeJson(res, 400, { ok: false, error: "id is required" });
-        const rec = gma.adoptCandidate(String(body.id), {
-          text: body.text !== undefined ? String(body.text) : undefined,
-          condition: body.condition !== undefined ? String(body.condition) : undefined,
-          kind: body.kind !== undefined ? String(body.kind) : undefined,
-          actor: "ui",
+        if (body.text !== undefined && typeof body.text !== "string") {
+          return writeJson(res, 400, { ok: false, error: "text must be a string" });
+        }
+        if (body.condition !== undefined && body.condition !== null && typeof body.condition !== "string") {
+          return writeJson(res, 400, { ok: false, error: "condition must be a string" });
+        }
+        const existingMem = gma.getMemory(String(body.id));
+        const preservedAdopt = preserveUnredactedMemoryFields(existingMem, vault, {
+          text: body.text !== undefined ? body.text : undefined,
+          condition: body.condition === null ? "" : body.condition !== undefined ? body.condition : undefined,
         });
+        const rec = gma.redactMemoriesForDisplay(
+          gma.adoptCandidate(String(body.id), {
+            text: preservedAdopt.text,
+            condition: preservedAdopt.condition,
+            displayText: preservedAdopt.displayText,
+            displayCondition: preservedAdopt.displayCondition,
+            kind: body.kind !== undefined ? String(body.kind) : undefined,
+            actor: "ui",
+          }),
+        );
         emitEvent("memory.updated", rec);
         return writeJson(res, 200, { ok: true, record: rec });
       }
       if (req.method === "POST" && pathname === "/api/memory/reject-candidate") {
-        const body = await readJsonObject(req);
+        const body = await readAuthedJson(req);
         if (!body.id) return writeJson(res, 400, { ok: false, error: "id is required" });
-        const rec = gma.rejectCandidate(String(body.id), String(body.reason || "UI에서 제안 후보 반려"));
+        const rec = gma.redactMemoriesForDisplay(gma.rejectCandidate(String(body.id), String(body.reason || "UI에서 제안 후보 반려")));
         emitEvent("memory.updated", rec);
         return writeJson(res, 200, { ok: true, record: rec });
       }
       if (req.method === "POST" && pathname === "/api/memory/correct") {
-        const body = await readJsonObject(req);
-        if (!body.id || !body.text) return writeJson(res, 400, { ok: false, error: "id and text are required" });
-        const rec = gma.correct({
-          id: String(body.id),
-          text: String(body.text),
-          condition: body.condition,
-          reason: String(body.reason || "UI에서 기준 보완"),
+        const body = await readAuthedJson(req);
+        if (body.text !== undefined && typeof body.text !== "string") {
+          return writeJson(res, 400, { ok: false, error: "text must be a string" });
+        }
+        if (body.condition !== undefined && body.condition !== null && typeof body.condition !== "string") {
+          return writeJson(res, 400, { ok: false, error: "condition must be a string" });
+        }
+        if (!body.id || (body.text === undefined && body.condition === undefined) || (body.text !== undefined && !body.text.trim())) {
+          return writeJson(res, 400, { ok: false, error: "id and text (or condition) are required" });
+        }
+        const existingMem = gma.getMemory(String(body.id));
+        const preservedCorrect = preserveUnredactedMemoryFields(existingMem, vault, {
+          text: body.text !== undefined ? body.text : undefined,
+          condition: body.condition === null ? "" : body.condition,
         });
+        const rec = gma.redactMemoriesForDisplay(
+          gma.correct({
+            id: String(body.id),
+            text: preservedCorrect.text,
+            condition: preservedCorrect.condition,
+            displayText: preservedCorrect.displayText,
+            displayCondition: preservedCorrect.displayCondition,
+            reason: String(body.reason || "UI에서 기준 보완"),
+          }),
+        );
         emitEvent("memory.updated", rec);
         return writeJson(res, 200, { ok: true, record: rec });
       }
       if (req.method === "POST" && pathname === "/api/memory/withdraw") {
-        const body = await readJsonObject(req);
+        const body = await readAuthedJson(req);
         if (!body.id) return writeJson(res, 400, { ok: false, error: "id is required" });
-        const rec = gma.withdraw(String(body.id), String(body.reason || "UI에서 기준 철회"));
+        const rec = gma.redactMemoriesForDisplay(
+          gma.withdraw(String(body.id), String(body.reason || "UI에서 기준 철회"), {
+            keepId: body.keepId ? String(body.keepId) : undefined,
+          }),
+        );
         emitEvent("memory.updated", rec);
         return writeJson(res, 200, { ok: true, record: rec });
       }
 
       if (req.method === "POST" && pathname === "/api/command") {
-        const body = await readJsonObject(req);
+        const body = await readAuthedJson(req);
         const instruction = String(body.instruction || "").trim();
         if (!instruction) return writeJson(res, 400, { ok: false, error: "Empty instruction" });
         const bots = listBots(db);
@@ -846,14 +1605,14 @@ export function createKernelApp(cfg, opts = {}) {
           if (dig && (dig.source_kind === "ext_bot" || dig.source_kind === "local_untrusted")) {
             untrustedSource = {
               source: `digest:${dig.source_kind}:${dig.bot_id}`,
-              text: `${dig.title || ""}\n${dig.summary_md || ""}`.trim(),
+              text: redactClip(`${dig.title || ""}\n${dig.summary_md || ""}`.trim(), 4000),
             };
           }
         }
         const run = await scheduler.runBot(targetId, {
           triggerType: "command",
           dryRun: Boolean(body.dryRun),
-          userInstruction: instruction.slice(0, 2000),
+          userInstruction: redactClip(instruction, 2000),
           untrustedSource,
         });
         return writeJson(res, 200, { ok: true, run });
@@ -875,7 +1634,7 @@ export function createKernelApp(cfg, opts = {}) {
       }
 
       if (req.method === "POST" && pathname === "/api/external-bots") {
-        const body = await readJsonObject(req);
+        const body = await readAuthedJson(req);
         const created = createExternalBot(db, body, { actor: "ui", registry });
         emitEvent("ext_bot.updated", { id: created.bot.id, action: "created" });
         return writeJson(res, 200, { ok: true, bot: created.bot, rawToken: created.rawToken });
@@ -883,7 +1642,7 @@ export function createKernelApp(cfg, opts = {}) {
 
       const extBotUpdateMatch = pathname.match(/^\/api\/external-bots\/([^/]+)$/);
       if (req.method === "PATCH" && extBotUpdateMatch) {
-        const body = await readJsonObject(req);
+        const body = await readAuthedJson(req);
         const bot = updateExternalBot(db, decodeParam(extBotUpdateMatch[1]), body, { actor: "ui", registry });
         emitEvent("ext_bot.updated", { id: bot.id, action: "updated" });
         return writeJson(res, 200, { ok: true, bot });
@@ -891,7 +1650,7 @@ export function createKernelApp(cfg, opts = {}) {
 
       const extBotRotateMatch = pathname.match(/^\/api\/external-bots\/([^/]+)\/rotate$/);
       if (req.method === "POST" && extBotRotateMatch) {
-        await readOptionalJsonObject(req);
+        await readAuthedJson(req, true);
         const resRot = rotateExternalBotToken(db, decodeParam(extBotRotateMatch[1]), "ui");
         emitEvent("ext_bot.updated", { id: resRot.bot.id, action: "rotated" });
         return writeJson(res, 200, { ok: true, bot: resRot.bot, rawToken: resRot.rawToken });
@@ -899,7 +1658,7 @@ export function createKernelApp(cfg, opts = {}) {
 
       const extBotRevokeMatch = pathname.match(/^\/api\/external-bots\/([^/]+)\/revoke$/);
       if (req.method === "POST" && extBotRevokeMatch) {
-        await readOptionalJsonObject(req);
+        await readAuthedJson(req, true);
         const bot = revokeExternalBot(db, decodeParam(extBotRevokeMatch[1]), { actor: "ui", broker });
         emitEvent("ext_bot.updated", { id: bot.id, action: "revoked" });
         return writeJson(res, 200, { ok: true, bot });
@@ -932,7 +1691,7 @@ export function createKernelApp(cfg, opts = {}) {
       }
 
       if (req.method === "POST" && pathname === "/api/connectors/approve") {
-        const body = await readJsonObject(req);
+        const body = await readAuthedJson(req);
         const expectedSha256 = typeof body.expectedSha256 === "string" ? body.expectedSha256.trim() : "";
         if (!expectedSha256) {
           return writeJson(res, 400, { ok: false, error: "expectedSha256 is required to approve connectors.json." });
@@ -953,6 +1712,13 @@ export function createKernelApp(cfg, opts = {}) {
         if (expectedSha256 !== preview.fileSha256) {
           throw httpError(409, "connectors.json changed since inspection; refresh and re-approve the new version.");
         }
+        const badConnectors = preview.statuses.filter((s) => s.error);
+        if (badConnectors.length > 0) {
+          throw httpError(
+            422,
+            `Connector validation failed: ${badConnectors.map((b) => `${b.id}: ${b.error}`).join("; ")}`,
+          );
+        }
         for (const cap of preview.capabilities) {
           if (registry.has(cap.name) && !connectorLoadedNames.has(cap.name)) {
             throw httpError(409, `Connector capability '${cap.name}' conflicts with existing non-file capability.`);
@@ -968,9 +1734,14 @@ export function createKernelApp(cfg, opts = {}) {
       }
 
       if (req.method === "POST" && pathname === "/api/notify/test") {
-        await readOptionalJsonObject(req);
+        await readAuthedJson(req, true);
         const notifyRes = await sendTestNotification(cfg);
-        return writeJson(res, notifyRes.sent ? 200 : 400, { ok: Boolean(notifyRes.sent), ...notifyRes });
+        const errDetail = notifyRes.error || notifyRes.skipped || (!notifyRes.sent ? `Push notification failed (HTTP ${notifyRes.status ?? "unknown"})` : "");
+        return writeJson(res, notifyRes.sent ? 200 : 400, {
+          ok: Boolean(notifyRes.sent),
+          ...notifyRes,
+          ...(errDetail ? { error: errDetail } : {}),
+        });
       }
 
       if (req.method === "GET" && pathname === "/api/doctor") {
@@ -1061,11 +1832,18 @@ export function createKernelApp(cfg, opts = {}) {
     const protoVer = mcpCheck.protocolVersion;
 
     const body = await readJsonBody(req, { strictContentType: true });
+    // Post-body re-verification closes token revocation/rotation race during slow/chunked body reads
+    const postBodyExtBot = authenticateExternalBot(db, req.headers.authorization, { touch: false });
+    if (!postBodyExtBot || postBodyExtBot.id !== extBot.id) {
+      return writeJson(res, 401, { ok: false, error: "Unauthorized external bot caller" }, false, {
+        "WWW-Authenticate": 'Bearer realm="mybee-external-hub"',
+      });
+    }
     if (Array.isArray(body) && body.length > 20) {
       return writeJson(res, 200, { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Batch request exceeds limit (20)." } });
     }
     const cost = Array.isArray(body) ? Math.max(1, body.length) : 1;
-    const rl = consumeExternalBotRateLimit(extBot.id, cost, 30);
+    const rl = consumeExternalBotRateLimit(postBodyExtBot.id, cost, 30);
     if (!rl.allowed) {
       return writeJson(res, 429, { ok: false, error: "Rate limit exceeded for external bot" }, false, {
         "Retry-After": String(rl.retryAfterSec),
@@ -1073,7 +1851,7 @@ export function createKernelApp(cfg, opts = {}) {
     }
 
     const rpcResp = await handleExternalHubMcp(body, {
-      extBot,
+      extBot: postBodyExtBot,
       db,
       cfg,
       broker,
@@ -1082,6 +1860,7 @@ export function createKernelApp(cfg, opts = {}) {
       registry,
       onEvent: emitEvent,
       protocolVersion: protoVer,
+      authHeader: String(req.headers.authorization || ""),
     });
     if (rpcResp === null) {
       res.writeHead(202, { "Content-Length": 0, "X-Content-Type-Options": "nosniff" });
@@ -1100,29 +1879,149 @@ export function createKernelApp(cfg, opts = {}) {
     scheduler,
     adapterRegistry,
     server,
+    ipcServer,
     extHubServer,
     start: (startOpts = {}) =>
       new Promise((resolve, reject) => {
-        if (routeMode === "full" && startOpts.recoverPendingState !== false) {
-          broker.recoverPendingState();
-        }
         server.once("error", reject);
         server.listen(cfg.port, cfg.host, () => {
           server.removeListener("error", reject);
           const addr = server.address();
           listenPort = typeof addr === "object" && addr ? addr.port : cfg.port;
           const finishStart = () => {
-            if (routeMode === "full" && startOpts.enableScheduler !== false) {
-              scheduler.start();
+            if (daemonChallengeSecret) {
+              try {
+                db.prepare(
+                  `INSERT INTO kv_meta (key, value, updated_at)
+                   VALUES ('daemon_challenge_secret', ?, ?)
+                   ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+                ).run(daemonChallengeSecret, new Date().toISOString());
+              } catch {
+                // ignore if minimal DB
+              }
             }
-            resolve({
-              host: cfg.host,
-              port: listenPort,
-              extHubHost: extHubServer ? cfg.extHubHost || "127.0.0.1" : "",
-              extHubPort: extHubListenPort,
+            if (activeIpcSocketPath) {
+              try {
+                db.prepare(
+                  `INSERT INTO kv_meta (key, value, updated_at)
+                   VALUES ('daemon_ipc_path', ?, ?)
+                   ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+                ).run(activeIpcSocketPath, new Date().toISOString());
+              } catch {
+                // ignore if minimal DB
+              }
+            }
+            const beginRuntime = () => {
+              if (routeMode === "full" && startOpts.recoverPendingState !== false) {
+                broker.recoverPendingState();
+                scheduler.recoverDeferredContinuations();
+                void gma.flushSync().catch(() => {});
+              }
+              if (routeMode === "full" && startOpts.enableScheduler !== false) {
+                scheduler.start();
+              }
+              resolve({
+                host: cfg.host,
+                port: listenPort,
+                ipcSocketPath: activeIpcSocketPath || "",
+                extHubHost: extHubServer ? cfg.extHubHost || "127.0.0.1" : "",
+                extHubPort: extHubListenPort,
+              });
+            };
+            warmupConfinedFsWorkerAsync().catch(() => {}).finally(beginRuntime);
+          };
+          const startIpcOrFinish = () => {
+            if (!ipcServer) return finishStart();
+            const sockPath = cfg.ipcSocketPath;
+            const isWinPipe = process.platform === "win32" && String(sockPath || "").startsWith("\\\\.\\pipe\\");
+            (async () => {
+              let listenIpcPath = sockPath;
+              if (isWinPipe) {
+                if (!cfg.ipcSocketExplicit) {
+                  const dataHash = shaToken(path.resolve(cfg.dataDir || sockPath)).slice(0, 16);
+                  listenIpcPath = `\\\\.\\pipe\\mybee-${dataHash}-${crypto.randomBytes(12).toString("hex")}`;
+                }
+                const alive = await probeUnixSocketAlive(listenIpcPath);
+                if (alive) {
+                  throw new Error(`IPC pipe already actively served by another daemon: ${listenIpcPath}`);
+                }
+                await new Promise((resIpc, rejIpc) => {
+                  ipcServer.once("error", rejIpc);
+                  ipcServer.listen({ path: listenIpcPath, readableAll: false, writableAll: false }, () => {
+                    ipcServer.removeListener("error", rejIpc);
+                    activeIpcSocketPath = listenIpcPath;
+                    resIpc();
+                  });
+                });
+              } else {
+                const sockDir = path.dirname(sockPath);
+                const dataDirResolved = cfg.dataDir ? path.resolve(cfg.dataDir) : "";
+                const uid = typeof process.getuid === "function" ? process.getuid() : 0;
+                const expectedFallbackSockDir = dataDirResolved
+                  ? path.resolve(path.join(os.tmpdir(), `mybee-${shaToken(dataDirResolved).slice(0, 16)}-${uid}`))
+                  : "";
+                const sockDirResolved = path.resolve(sockDir);
+                const isDedicatedSockDir =
+                  (dataDirResolved && sockDirResolved === dataDirResolved) ||
+                  (expectedFallbackSockDir && sockDirResolved === expectedFallbackSockDir);
+                const existedBefore = Boolean(fs.lstatSync(sockDir, { throwIfNoEntry: false }));
+                if (!existedBefore) {
+                  fs.mkdirSync(sockDir, { recursive: true, mode: 0o700 });
+                }
+                const dirSt = fs.lstatSync(sockDir);
+                if (dirSt.isSymbolicLink() || !dirSt.isDirectory()) {
+                  throw new Error(`Unsafe IPC socket directory (symlink or non-dir): ${sockDir}`);
+                }
+                if (typeof process.getuid === "function" && dirSt.uid !== process.getuid()) {
+                  throw new Error(`Unsafe IPC socket directory ownership: ${sockDir}`);
+                }
+                if (!existedBefore || isDedicatedSockDir) {
+                  if ((dirSt.mode & 0o077) !== 0) {
+                    try {
+                      fs.chmodSync(sockDir, 0o700);
+                    } catch {
+                      // ignore on non-POSIX
+                    }
+                  }
+                } else if ((dirSt.mode & 0o077) !== 0) {
+                  throw new Error(`Unsafe IPC socket directory permissions (refusing chmod on shared parent dir): ${sockDir}`);
+                }
+                const existingSockSt = fs.lstatSync(sockPath, { throwIfNoEntry: false });
+                if (existingSockSt) {
+                  if (existingSockSt.isSymbolicLink() || !existingSockSt.isSocket()) {
+                    throw new Error(`Refusing to overwrite non-socket IPC path: ${sockPath}`);
+                  }
+                  if (typeof process.getuid === "function" && existingSockSt.uid !== process.getuid()) {
+                    throw new Error(`Unsafe existing IPC socket ownership: ${sockPath}`);
+                  }
+                  const alive = await probeUnixSocketAlive(sockPath);
+                  if (alive) {
+                    throw new Error(`IPC socket already actively served by another daemon: ${sockPath}`);
+                  }
+                  fs.unlinkSync(sockPath);
+                }
+                await new Promise((resIpc, rejIpc) => {
+                  ipcServer.once("error", rejIpc);
+                  ipcServer.listen(sockPath, () => {
+                    ipcServer.removeListener("error", rejIpc);
+                    try {
+                      fs.chmodSync(sockPath, 0o600);
+                    } catch {
+                      // ignore on non-POSIX
+                    }
+                    activeIpcSocketPath = sockPath;
+                    resIpc();
+                  });
+                });
+              }
+              finishStart();
+            })().catch((ipcErr) => {
+              try { server.close(); } catch { /* ignore */ }
+              try { extHubServer?.close(); } catch { /* ignore */ }
+              reject(ipcErr);
             });
           };
-          if (!extHubServer) return finishStart();
+          if (!extHubServer) return startIpcOrFinish();
 
           const onExtErr = (extErr) => {
             try {
@@ -1137,7 +2036,7 @@ export function createKernelApp(cfg, opts = {}) {
             extHubServer.removeListener("error", onExtErr);
             const extAddr = extHubServer.address();
             extHubListenPort = typeof extAddr === "object" && extAddr ? extAddr.port : cfg.extHubPort;
-            finishStart();
+            startIpcOrFinish();
           });
         });
       }),
@@ -1145,7 +2044,9 @@ export function createKernelApp(cfg, opts = {}) {
       if (stopPromise) return stopPromise;
       stopPromise = (async () => {
         clearInterval(ssePingTimer);
+        let closingIpcPath = "";
         try {
+          gma.stop();
           scheduler.stop();
           broker.close();
           sessionTokens.clear();
@@ -1173,7 +2074,22 @@ export function createKernelApp(cfg, opts = {}) {
                   });
                 })
               : Promise.resolve();
-          await Promise.all([closeHttp(server), closeHttp(extHubServer)]);
+          await Promise.all([closeHttp(server), closeHttp(ipcServer), closeHttp(extHubServer)]);
+          closingIpcPath = activeIpcSocketPath;
+          if (activeIpcSocketPath) {
+            const isWinPipe = process.platform === "win32" && activeIpcSocketPath.startsWith("\\\\.\\pipe\\");
+            if (!isWinPipe) {
+              try {
+                const sockSt = fs.lstatSync(activeIpcSocketPath, { throwIfNoEntry: false });
+                if (sockSt && !sockSt.isSymbolicLink() && sockSt.isSocket()) {
+                  fs.unlinkSync(activeIpcSocketPath);
+                }
+              } catch {
+                // ignore unlink error
+              }
+            }
+            activeIpcSocketPath = "";
+          }
           await Promise.all([scheduler.waitForIdle(2000), broker.waitForIdle(2000)]);
           let flushTimer = null;
           await Promise.race([
@@ -1184,6 +2100,20 @@ export function createKernelApp(cfg, opts = {}) {
             }),
           ]).finally(() => clearTimeout(flushTimer));
         } finally {
+          if (daemonChallengeSecret) {
+            try {
+              db.prepare(`DELETE FROM kv_meta WHERE key = 'daemon_challenge_secret' AND value = ?`).run(daemonChallengeSecret);
+            } catch {
+              // ignore DB closed/missing
+            }
+          }
+          if (closingIpcPath) {
+            try {
+              db.prepare(`DELETE FROM kv_meta WHERE key = 'daemon_ipc_path' AND value = ?`).run(closingIpcPath);
+            } catch {
+              // ignore DB closed/missing
+            }
+          }
           db.close();
         }
       })();
@@ -1252,7 +2182,7 @@ function validateMcpHttpPreconditions(req, res) {
   return { ok: true, protocolVersion: protoVer };
 }
 
-async function dispatchJsonRpcHttp(req, res, handler) {
+async function dispatchJsonRpcHttp(req, res, beforeOrHandler, maybeHandler = null) {
   let body;
   try {
     body = await readJsonBody(req, { strictContentType: true });
@@ -1262,12 +2192,37 @@ async function dispatchJsonRpcHttp(req, res, handler) {
     }
     return writeJson(res, 200, { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } });
   }
-  const rpcResp = await handler(body);
+  let rpcResp;
+  if (typeof maybeHandler === "function") {
+    const authCtx = await beforeOrHandler();
+    if (!authCtx || authCtx.__unauthorized) {
+      return writeJson(res, 401, { error: "Invalid or revoked run token" });
+    }
+    rpcResp = await maybeHandler(body, authCtx);
+  } else {
+    rpcResp = await beforeOrHandler(body);
+  }
   if (rpcResp === null) {
     res.writeHead(202, { "Content-Length": 0, "X-Content-Type-Options": "nosniff" });
     return res.end();
   }
   return writeJson(res, 200, rpcResp);
+}
+
+function probeUnixSocketAlive(sockPath, timeoutMs = 250) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const sock = net.createConnection(sockPath);
+    const finish = (alive) => {
+      if (settled) return;
+      settled = true;
+      try { sock.destroy(); } catch { /* ignore */ }
+      resolve(alive);
+    };
+    sock.setTimeout(timeoutMs, () => finish(false));
+    sock.once("connect", () => finish(true));
+    sock.once("error", () => finish(false));
+  });
 }
 
 function serveUiAsset(res, relPath, headOnly = false) {
@@ -1362,6 +2317,17 @@ function isExtHubHostAllowed(hostHeader, cfg, extPort) {
   return false;
 }
 
+function hasCookieName(cookieHeader, name) {
+  const raw = String(cookieHeader || "");
+  if (!raw) return false;
+  for (const part of raw.split(";")) {
+    const idx = part.indexOf("=");
+    const key = (idx === -1 ? part : part.slice(0, idx)).trim();
+    if (key === name) return true;
+  }
+  return false;
+}
+
 function parseCookieValue(cookieHeader, name) {
   const raw = String(cookieHeader || "");
   if (!raw) return null;
@@ -1428,19 +2394,90 @@ function checkDirectCredentials(req, cfg) {
   return false;
 }
 
-function checkOperatorAuth(req, cfg, sessionTokens, onExpireSession = null) {
+function checkOperatorAuth(
+  req,
+  cfg,
+  sessionTokens,
+  onExpireSession = null,
+  db = null,
+  revokedHashes = null,
+  revokedFamilies = null,
+) {
   if (!cfg.requireAuth) return true;
   const tok = extractBearerToken(req.headers.authorization) || parseCookieValue(req.headers.cookie, SESSION_COOKIE_NAME);
   if (tok && sessionTokens) {
     const hash = shaToken(tok);
+    if (revokedHashes?.has(hash)) {
+      sessionTokens.delete(hash);
+      return checkDirectCredentials(req, cfg);
+    }
+    if (db) {
+      try {
+        const row = db.prepare(`SELECT user, expires_at, family_id FROM ui_sessions WHERE token_hash = ?`).get(hash);
+        if (row) {
+          const fam = row.family_id || hash;
+          const famRevoked =
+            revokedFamilies?.has(fam) ||
+            Boolean(
+              db
+                .prepare(`SELECT 1 FROM ui_revoked_families WHERE family_id = ? OR family_id = ? LIMIT 1`)
+                .get(fam, hash),
+            );
+          if (row.expires_at > Date.now() && !famRevoked) {
+            sessionTokens.set(hash, { expiresAt: row.expires_at, user: row.user, familyId: fam });
+            return hash;
+          }
+          sessionTokens.delete(hash);
+          if (typeof onExpireSession === "function") onExpireSession(hash);
+          return false;
+        }
+        sessionTokens.delete(hash);
+        if (revokedFamilies?.size || revokedHashes?.size) {
+          // ensure revoked runtime markers override cached entries
+        }
+        return checkDirectCredentials(req, cfg);
+      } catch (err) {
+        if (!/no such table/i.test(String(err?.message || err || ""))) {
+          return false;
+        }
+      }
+    }
     const rec = sessionTokens.get(hash);
     if (rec) {
-      if (rec.expiresAt > Date.now()) return hash;
+      if (rec.expiresAt > Date.now() && !revokedFamilies?.has(rec.familyId)) return hash;
       sessionTokens.delete(hash);
       if (typeof onExpireSession === "function") onExpireSession(hash);
     }
   }
   return checkDirectCredentials(req, cfg);
+}
+
+function assertLocalMutableBot(db, botId) {
+  const bot = getBot(db, botId);
+  if (bot?.config?.externalProxy === true) {
+    throw httpError(403, `External bot proxy '${botId}' cannot be modified via /api/bots; use External Hub settings.`);
+  }
+}
+
+function isHttpsRequest(req, cfg = null) {
+  if (req.socket?.encrypted) return true;
+  const proto = String(req.headers["x-forwarded-proto"] || "").split(",")[0].trim().toLowerCase();
+  if (proto === "https") return true;
+  if (cfg?.publicUrl && String(cfg.publicUrl).startsWith("https://")) {
+    try {
+      const pubHost = new URL(cfg.publicUrl).host.toLowerCase();
+      const reqHost = String(req.headers.host || "").split(",")[0].trim().toLowerCase();
+      if (pubHost && reqHost === pubHost) return true;
+    } catch {
+      // ignore invalid URL
+    }
+  }
+  return false;
+}
+
+function isLoopbackSocket(remoteAddr) {
+  const ip = String(remoteAddr || "").trim().toLowerCase();
+  return ip === "127.0.0.1" || ip === "::1" || ip === "::ffff:127.0.0.1";
 }
 
 function shaToken(t) {

@@ -60,6 +60,26 @@ export function loadConfig(env = process.env) {
   );
   const logRoots = parseList(envPick(env, "LOG_ROOTS")).map((p) => path.resolve(p));
   const dbPath = path.resolve(envPick(env, "DB_PATH") || path.join(dataDir, "kernel.sqlite"));
+  const explicitIpcSocket = envPick(env, "IPC_SOCKET");
+  const dataDirHash = sha256Hex(path.resolve(dataDir)).slice(0, 16);
+  const winPipePath = `\\\\.\\pipe\\mybee-${dataDirHash}`;
+  const defaultSockPath = path.join(dataDir, "daemon.sock");
+  const uid = typeof process.getuid === "function" ? process.getuid() : 0;
+  const fallbackSockPath = path.join(
+    os.tmpdir(),
+    `mybee-${dataDirHash}-${uid}`,
+    "d.sock",
+  );
+  const ipcSocketExplicit = Boolean(explicitIpcSocket);
+  const ipcSocketPath = explicitIpcSocket
+    ? (process.platform === "win32" && explicitIpcSocket.startsWith("\\\\.\\pipe\\")
+        ? explicitIpcSocket
+        : path.resolve(explicitIpcSocket))
+    : process.platform === "win32"
+      ? winPipePath
+      : Buffer.byteLength(defaultSockPath, "utf8") <= 96
+        ? defaultSockPath
+        : fallbackSockPath;
   const vaultAgeFile = path.resolve(envPick(env, "VAULT_AGE_FILE") || path.join(dataDir, "vault.age"));
   const rawAgeKeyFile = envPick(env, "AGE_KEY_FILE");
   const ageIdentityFile = rawAgeKeyFile
@@ -272,6 +292,8 @@ export function loadConfig(env = process.env) {
     workspaceRoot,
     logRoots,
     dbPath,
+    ipcSocketPath,
+    ipcSocketExplicit,
     vaultAgeFile,
     ageIdentityFile,
     uiUser,

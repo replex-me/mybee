@@ -48,9 +48,32 @@ if (prev.sig === sig) {
   process.exit(0);
 }
 
-const changed = entries.filter((e) => prev.seen?.[e.path] !== e.stamp).slice(0, 20);
-const nextSeen = Object.fromEntries(entries.map((e) => [e.path, e.stamp]));
-fs.writeFileSync(stateFile, JSON.stringify({ sig, seen: nextSeen, updatedAt: new Date().toISOString() }), { mode: 0o600 });
+const allChanged = entries.filter((e) => prev.seen?.[e.path] !== e.stamp);
+const changed = allChanged.slice(0, 20);
+const isDryRun = process.env.MYBEE_FILTER_DRY_RUN === "1";
+const stagedStateFile = process.env.MYBEE_FILTER_STAGED_STATE ? path.resolve(process.env.MYBEE_FILTER_STAGED_STATE) : "";
+if (!isDryRun) {
+  const existingPaths = new Set(entries.map((e) => e.path));
+  const nextSeen = {};
+  for (const [k, v] of Object.entries(prev.seen || {})) {
+    if (existingPaths.has(k)) nextSeen[k] = v;
+  }
+  for (const c of changed) {
+    nextSeen[c.path] = c.stamp;
+  }
+  const nextSig = allChanged.length > changed.length ? "" : sig;
+  const statePayload = JSON.stringify({ sig: nextSig, seen: nextSeen, updatedAt: new Date().toISOString() });
+  if (stagedStateFile) {
+    fs.mkdirSync(path.dirname(stagedStateFile), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(
+      stagedStateFile,
+      JSON.stringify({ targetFile: stateFile, content: statePayload }),
+      { mode: 0o600 },
+    );
+  } else {
+    fs.writeFileSync(stateFile, statePayload, { mode: 0o600 });
+  }
+}
 
 console.log(
   JSON.stringify({

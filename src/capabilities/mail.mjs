@@ -1,6 +1,7 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
-import { CTRL_BIDI_TEST_RE } from "../shared.mjs";
-import { readBoundedFileNoFollow, resolveConfinedPath, writeFileNoFollow } from "./files.mjs";
+import { CTRL_BIDI_TEST_RE, httpError } from "../shared.mjs";
+import { getProtectedFileTargets, runConfinedFsHelperAsync } from "./files.mjs";
 import {
   listUnreadViaGws,
   listUnreadViaHimalaya,
@@ -47,26 +48,7 @@ export function normalizeSingleEmail(raw) {
  * @param {{ execFileFn?: Function, resolveBinFn?: Function }} [opts]
  */
 export function createMailCapabilities(opts = {}) {
-  const queuePath = (ctx) =>
-    resolveConfinedPath(ctx.cfg.workspaceRoot, "inbox/mail-queue.json", {
-      mustExist: false,
-      excludedRoots: [ctx.cfg.botsDir],
-    });
-  const labelsPath = (ctx) =>
-    resolveConfinedPath(ctx.cfg.workspaceRoot, "inbox/mail-labels.json", {
-      mustExist: false,
-      excludedRoots: [ctx.cfg.botsDir],
-    });
-  const draftFile = (ctx, safeId) =>
-    resolveConfinedPath(ctx.cfg.workspaceRoot, `outbox/drafts/${safeId}.json`, {
-      mustExist: false,
-      excludedRoots: [ctx.cfg.botsDir],
-    });
-  const sentFile = (ctx, receiptId) =>
-    resolveConfinedPath(ctx.cfg.workspaceRoot, `outbox/sent/${receiptId}.json`, {
-      mustExist: false,
-      excludedRoots: [ctx.cfg.botsDir],
-    });
+  const mailExcludedRoots = (ctx) => getProtectedFileTargets(ctx.cfg);
 
   return [
     {
@@ -105,8 +87,20 @@ export function createMailCapabilities(opts = {}) {
             };
           }
         }
-        const qp = queuePath(ctx);
-        const items = fs.lstatSync(qp, { throwIfNoEntry: false }) ? JSON.parse(readBoundedFileNoFollow(qp, 262144).text) : [];
+        let items = [];
+        try {
+          const h = await runConfinedFsHelperAsync({
+            op: "read_bounded",
+            rootDir: ctx.cfg.workspaceRoot,
+            excludedRoots: mailExcludedRoots(ctx),
+            parts: ["inbox", "mail-queue.json"],
+            maxBytes: 262144,
+          });
+          const rawTxt = Buffer.from(h.base64 || "", "base64").toString("utf8");
+          items = rawTxt.trim() ? JSON.parse(rawTxt) : [];
+        } catch (err) {
+          if (!String(err?.message || "").includes("does not exist")) throw err;
+        }
         const subset = Array.isArray(items) ? items.slice(0, limit) : [];
         return {
           data: { driver: "local", count: subset.length, messages: subset },
@@ -130,29 +124,76 @@ export function createMailCapabilities(opts = {}) {
           label: { type: "string", description: "부여할 라벨 이름" },
         },
       },
-      execute: async (input, ctx) => {
+      prepareUndoBefore: async (input, ctx) => {
         const msgId = sanitizeId(input.messageId);
-        const lp = labelsPath(ctx);
-        const rawCur = fs.lstatSync(lp, { throwIfNoEntry: false }) ? JSON.parse(readBoundedFileNoFollow(lp, 131072).text) : {};
-        const cur = Object.assign(Object.create(null), rawCur);
-        const prevLabel = Object.hasOwn(cur, msgId) ? cur[msgId] : null;
-        cur[msgId] = String(input.label).slice(0, 60);
-        writeFileNoFollow(lp, JSON.stringify(cur, null, 2));
+        const label = String(input.label).slice(0, 60);
+        let prevLabel = null;
+        const snap = await runConfinedFsHelperAsync(
+          {
+            op: "read_optional_snapshot",
+            rootDir: ctx.cfg.workspaceRoot,
+            excludedRoots: mailExcludedRoots(ctx),
+            parts: ["inbox", "mail-labels.json"],
+            maxBytes: 1048576,
+          },
+          { signal: ctx?.abortSignal },
+        );
+        if (snap?.existed && snap.contentBase64) {
+          const rawTxt = Buffer.from(snap.contentBase64, "base64").toString("utf8");
+          const curData = rawTxt.trim() ? JSON.parse(rawTxt) : {};
+          if (curData && typeof curData === "object" && !Array.isArray(curData) && Object.hasOwn(curData, msgId)) {
+            prevLabel = curData[msgId] ?? null;
+          }
+        }
         return {
-          data: { messageId: msgId, label: cur[msgId] },
-          summary: `메일 분류(${msgId} → ${cur[msgId]})`,
           undoBefore: { messageId: msgId, prevLabel },
-          undoAfter: { messageId: msgId, label: cur[msgId] },
+          undoAfter: { messageId: msgId, label },
         };
       },
-      undo: async (beforeState, _afterState, ctx) => {
-        const lp = labelsPath(ctx);
-        const rawCur = fs.lstatSync(lp, { throwIfNoEntry: false }) ? JSON.parse(readBoundedFileNoFollow(lp, 131072).text) : {};
-        const cur = Object.assign(Object.create(null), rawCur);
-        if (beforeState.prevLabel === null) delete cur[beforeState.messageId];
-        else cur[beforeState.messageId] = beforeState.prevLabel;
-        writeFileNoFollow(lp, JSON.stringify(cur, null, 2));
-        return `메일 라벨 복원 (${beforeState.messageId})`;
+      execute: async (input, ctx) => {
+        const msgId = sanitizeId(input.messageId);
+        const label = String(input.label).slice(0, 60);
+        const res = await runConfinedFsHelperAsync(
+          {
+            op: "flock_json_update",
+            action: "mail_label_set",
+            rootDir: ctx.cfg.workspaceRoot,
+            excludedRoots: mailExcludedRoots(ctx),
+            parts: ["inbox", "mail-labels.json"],
+            messageId: msgId,
+            label,
+            maxBytes: 1048576,
+          },
+          { signal: ctx?.abortSignal },
+        );
+        return {
+          data: { messageId: msgId, label: res.label },
+          summary: `메일 분류(${msgId} → ${res.label})`,
+          undoBefore: { messageId: msgId, prevLabel: res.prevLabel ?? null },
+          undoAfter: { messageId: msgId, label: res.label },
+        };
+      },
+      undo: async (beforeState, afterState, ctx) => {
+        if (!afterState || !Object.hasOwn(afterState, "label")) {
+          throw httpError(409, "Cannot safely undo mail label: missing post-execution label state.");
+        }
+        try {
+          await runConfinedFsHelperAsync({
+            op: "flock_json_update",
+            action: "mail_label_undo",
+            rootDir: ctx.cfg.workspaceRoot,
+            excludedRoots: mailExcludedRoots(ctx),
+            parts: ["inbox", "mail-labels.json"],
+            messageId: beforeState.messageId,
+            expectedLabel: afterState.label,
+            prevLabel: beforeState.prevLabel ?? null,
+            maxBytes: 1048576,
+          });
+          return `메일 라벨 복원 (${beforeState.messageId})`;
+        } catch (err) {
+          if (err?.statusCode === 409) throw err;
+          throw httpError(409, `Cannot undo mail label: label store unreadable or changed (${err?.message || err}).`);
+        }
       },
     },
     {
@@ -172,12 +213,9 @@ export function createMailCapabilities(opts = {}) {
           body: { type: "string", description: "본문" },
         },
       },
-      execute: async (input, ctx) => {
+      prepareUndoBefore: async (input, ctx) => {
         const safeTo = normalizeSingleEmail(input.to);
         const safeId = sanitizeId(input.draftId);
-        const file = draftFile(ctx, safeId);
-        const existed = Boolean(fs.lstatSync(file, { throwIfNoEntry: false }));
-        const prev = existed ? readBoundedFileNoFollow(file, 131072).text : null;
         const draftObj = {
           draftId: safeId,
           to: safeTo,
@@ -185,22 +223,104 @@ export function createMailCapabilities(opts = {}) {
           body: String(input.body),
           savedAt: new Date().toISOString(),
         };
-        writeFileNoFollow(file, JSON.stringify(draftObj, null, 2));
+        const nextBuf = Buffer.from(JSON.stringify(draftObj, null, 2), "utf8");
+        if (nextBuf.length > 262144) {
+          throw httpError(400, "Draft content exceeds maximum allowed size (262144 bytes).");
+        }
+        const snap = await runConfinedFsHelperAsync(
+          {
+            op: "read_optional_snapshot",
+            rootDir: ctx.cfg.workspaceRoot,
+            excludedRoots: mailExcludedRoots(ctx),
+            parts: ["outbox", "drafts", `${safeId}.json`],
+            maxBytes: 262144,
+          },
+          { signal: ctx?.abortSignal },
+        );
+        const afterSha256 = crypto.createHash("sha256").update(nextBuf).digest("hex");
+        ctx.preparedUndoState = {
+          draftId: safeId,
+          draftObj,
+          nextBuf,
+          afterSha256,
+          expectedPrevExisted: Boolean(snap?.existed),
+          expectedPrevSha256: snap?.existed ? String(snap.sha256 || "") : null,
+        };
+        return {
+          undoBefore: {
+            draftId: safeId,
+            existed: Boolean(snap?.existed),
+            prevBase64: snap?.existed ? (snap.contentBase64 ?? "") : null,
+          },
+          undoAfter: { draftId: safeId, afterSha256 },
+        };
+      },
+      execute: async (input, ctx) => {
+        const safeTo = normalizeSingleEmail(input.to);
+        const safeId = sanitizeId(input.draftId);
+        const prepared =
+          ctx?.preparedUndoState?.draftId === safeId ? ctx.preparedUndoState : null;
+        const draftObj = prepared?.draftObj || {
+          draftId: safeId,
+          to: safeTo,
+          subject: String(input.subject),
+          body: String(input.body),
+          savedAt: new Date().toISOString(),
+        };
+        const nextBuf = prepared?.nextBuf || Buffer.from(JSON.stringify(draftObj, null, 2), "utf8");
+        if (nextBuf.length > 262144) {
+          throw httpError(400, "Draft content exceeds maximum allowed size (262144 bytes).");
+        }
+        const h = await runConfinedFsHelperAsync(
+          {
+            op: "write_note",
+            rootDir: ctx.cfg.workspaceRoot,
+            excludedRoots: mailExcludedRoots(ctx),
+            parts: ["outbox", "drafts", `${safeId}.json`],
+            contentBase64: nextBuf.toString("base64"),
+            ...(prepared
+              ? {
+                  expectedPrevExisted: Boolean(prepared.expectedPrevExisted),
+                  expectedPrevSha256: prepared.expectedPrevSha256 ?? null,
+                }
+              : {}),
+          },
+          { signal: ctx?.abortSignal },
+        );
         return {
           data: { saved: true, draftId: safeId, to: draftObj.to },
           summary: `회신 초안 저장: ${draftObj.subject}`,
-          undoBefore: { draftId: safeId, existed, prev },
-          undoAfter: { draftId: safeId },
+          undoBefore: {
+            draftId: safeId,
+            existed: Boolean(h.existed),
+            prevBase64: h.existed ? (h.previousBase64 ?? "") : null,
+          },
+          undoAfter: { draftId: safeId, afterSha256: h.afterSha256 },
         };
       },
-      undo: async (beforeState, _afterState, ctx) => {
-        const file = draftFile(ctx, sanitizeId(beforeState.draftId));
-        if (!beforeState.existed) {
-          if (fs.lstatSync(file, { throwIfNoEntry: false })) fs.unlinkSync(file);
-          return `저장된 초안 삭제 복원`;
+      undo: async (beforeState, afterState, ctx) => {
+        if (!afterState?.afterSha256) {
+          throw httpError(409, "Cannot safely undo mail draft: missing post-execution checksum.");
         }
-        writeFileNoFollow(file, String(beforeState.prev));
-        return `이전 초안으로 복원`;
+        if (beforeState.existed && typeof beforeState.prevBase64 !== "string") {
+          throw httpError(409, "Cannot safely undo mail draft: missing lossless binary snapshot.");
+        }
+        const safeId = sanitizeId(beforeState.draftId);
+        try {
+          await runConfinedFsHelperAsync({
+            op: "undo_write_note",
+            rootDir: ctx.cfg.workspaceRoot,
+            excludedRoots: mailExcludedRoots(ctx),
+            parts: ["outbox", "drafts", `${safeId}.json`],
+            existed: Boolean(beforeState.existed),
+            expectedSha256: afterState.afterSha256,
+            previousBase64: beforeState.existed ? (beforeState.prevBase64 ?? "") : null,
+          });
+          return beforeState.existed ? `이전 초안으로 복원` : `저장된 초안 삭제 복원`;
+        } catch (err) {
+          if (err?.statusCode === 409) throw err;
+          throw httpError(409, `Cannot undo mail draft: target draft changed (${err?.message || err}).`);
+        }
       },
     },
     {
@@ -245,7 +365,7 @@ export function createMailCapabilities(opts = {}) {
           sent = true;
           deliveryMode = "himalaya_cli";
           remoteId = himOut.remoteId;
-        } else if (resendKey && !ctx.disableLiveMail) {
+        } else if (resendKey && !ctx.disableLiveMail && ctx.cfg?.mail?.driver !== "local") {
           const resp = await fetch("https://api.resend.com/emails", {
             method: "POST",
             headers: {
@@ -270,26 +390,46 @@ export function createMailCapabilities(opts = {}) {
         }
 
         const receiptId = `${Date.now()}-${sanitizeId(safeTo)}`;
-        const receiptFile = sentFile(ctx, receiptId);
-        writeFileNoFollow(
-          receiptFile,
-          JSON.stringify(
+        let receiptWarning = null;
+        try {
+          const receiptBuf = Buffer.from(
+            JSON.stringify(
+              {
+                to: safeTo,
+                subject: safeSubject,
+                body: input.body,
+                sent,
+                deliveryMode,
+                remoteId,
+                sentAt: new Date().toISOString(),
+              },
+              null,
+              2,
+            ),
+            "utf8",
+          );
+          if (receiptBuf.length > 262144) {
+            throw httpError(400, "Mail receipt exceeds maximum allowed size (262144 bytes).");
+          }
+          await runConfinedFsHelperAsync(
             {
-              to: safeTo,
-              subject: safeSubject,
-              body: input.body,
-              sent,
-              deliveryMode,
-              remoteId,
-              sentAt: new Date().toISOString(),
+              op: "write_note",
+              rootDir: ctx.cfg.workspaceRoot,
+              excludedRoots: mailExcludedRoots(ctx),
+              parts: ["outbox", "sent", `${receiptId}.json`],
+              contentBase64: receiptBuf.toString("base64"),
             },
-            null,
-            2,
-          ),
-        );
+            { signal: ctx?.abortSignal },
+          );
+        } catch (err) {
+          if (!sent) throw err;
+          receiptWarning = String(err?.message || err);
+        }
 
+        const data = { sent, deliveryMode, remoteId, to: safeTo, subject: safeSubject };
+        if (receiptWarning) data.receiptWarning = receiptWarning;
         return {
-          data: { sent, deliveryMode, remoteId, to: safeTo, subject: safeSubject },
+          data,
           summary: sent
             ? `메일 발송 (${deliveryMode}): ${safeTo} — ${safeSubject}`
             : `로컬 발송 기록 저장 (외부 메일 미연결 — 실제 미발송): ${safeTo} — ${safeSubject}`,

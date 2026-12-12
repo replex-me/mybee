@@ -141,10 +141,30 @@ export function normalizePromoteHours(rawHours) {
  */
 export function validatePromoteSpec(
   db,
-  { botId, capability, condition, ticketId = null, payloadOverride = null, capabilityMeta, expiresInDays = 30, expiresInHours = undefined },
+  {
+    botId,
+    capability,
+    condition,
+    ticketId = null,
+    payloadOverride = null,
+    capabilityMeta,
+    expiresInDays = 30,
+    expiresInHours = undefined,
+    requireBotExists = false,
+  },
 ) {
   if (!botId || botId === "*") {
     throw policyErr(400, "Trust promotion must target a specific botId (wildcard '*' is forbidden).");
+  }
+  const existingBotRow = db.prepare(`SELECT id, config_json FROM bots WHERE id = ?`).get(botId);
+  if (requireBotExists && !existingBotRow) {
+    throw policyErr(404, `Bot not found: ${botId}`);
+  }
+  if (existingBotRow?.config_json) {
+    const parsedBotCfg = safeJson(existingBotRow.config_json, {});
+    if (parsedBotCfg?.externalProxy === true || botId.startsWith("ext-") && parsedBotCfg?.externalBotId) {
+      throw policyErr(403, "External bot proxies cannot be promoted to automatic L1 rules.");
+    }
   }
   if (!capabilityMeta || capabilityMeta.defaultLevel === "L3" || capabilityMeta.hardLocked) {
     throw policyErr(403, `Cannot promote trust rule for hard-locked capability: ${capability}`);
@@ -231,15 +251,30 @@ export function validatePromoteSpec(
  * @param {{ botId: string, capability: string, condition: object, ticketId?: string|null, capabilityMeta: object, expiresInDays?: number, expiresInHours?: number }} params
  * @returns {object}
  */
-export function promoteTrustRule(db, { botId, capability, condition, ticketId = null, capabilityMeta, expiresInDays = 30, expiresInHours = undefined }) {
+export function promoteTrustRule(
+  db,
+  {
+    botId,
+    capability,
+    condition,
+    ticketId = null,
+    payloadOverride = null,
+    capabilityMeta,
+    expiresInDays = 30,
+    expiresInHours = undefined,
+    requireBotExists = false,
+  },
+) {
   const { sanitized, expiresAt } = validatePromoteSpec(db, {
     botId,
     capability,
     condition,
     ticketId,
+    payloadOverride,
     capabilityMeta,
     expiresInDays,
     expiresInHours,
+    requireBotExists,
   });
 
   const id = crypto.randomUUID();
@@ -274,12 +309,23 @@ export function inferSuggestedCondition(capability, payload) {
       return null;
     }
   }
-  if (capability.startsWith("files.") && typeof payload.toPath === "string" && payload.toPath.includes("/")) {
+  if (capability === "files.move" && typeof payload.toPath === "string" && payload.toPath.includes("/")) {
     try {
       const prefix = normalizeRelPrefix(payload.toPath.split("/").slice(0, -1).join("/"));
-      if (prefix) return { pathPrefix: prefix };
+      if (prefix) return { toPrefix: prefix };
     } catch {
       return null;
+    }
+  }
+  if (capability.startsWith("files.") && capability !== "files.delete" && capability !== "files.move") {
+    const rawRel = typeof payload.path === "string" ? payload.path : typeof payload.toPath === "string" ? payload.toPath : "";
+    if (rawRel.includes("/")) {
+      try {
+        const prefix = normalizeRelPrefix(rawRel.split("/").slice(0, -1).join("/"));
+        if (prefix) return { pathPrefix: prefix };
+      } catch {
+        return null;
+      }
     }
   }
   if (capability === "system.restart_service" && typeof payload.service === "string" && SERVICE_NAME_RE.test(payload.service.trim())) {
@@ -305,12 +351,20 @@ function matchesCondition(cond, payload) {
       return false;
     }
   }
-  if (cond.pathPrefix || cond.toPrefix) {
-    const pref = cond.toPrefix || cond.pathPrefix;
-    const rawP = String(payload?.toPath || payload?.path || "");
+  if (cond.pathPrefix) {
+    const rawP = String(payload?.fromPath || payload?.path || "");
     try {
       const normP = normalizeRelPrefix(rawP);
-      if (normP !== pref && !normP.startsWith(`${pref}/`)) return false;
+      if (normP !== cond.pathPrefix && !normP.startsWith(`${cond.pathPrefix}/`)) return false;
+    } catch {
+      return false;
+    }
+  }
+  if (cond.toPrefix) {
+    const rawTo = String(payload?.toPath || "");
+    try {
+      const normTo = normalizeRelPrefix(rawTo);
+      if (normTo !== cond.toPrefix && !normTo.startsWith(`${cond.toPrefix}/`)) return false;
     } catch {
       return false;
     }
@@ -344,13 +398,20 @@ function normalizeMatchText(s) {
  * @param {{ includeDisabled?: boolean }} [opts]
  */
 export function listPolicyRules(db, opts = {}) {
-  const where = opts.includeDisabled ? "" : "WHERE enabled = 1";
-  const rows = db
-    .prepare(
-      `SELECT id, bot_id, capability, level, match_condition_json, promoted_from_ticket_id, enabled, created_at, expires_at
-       FROM policy_rules ${where} ORDER BY created_at DESC LIMIT 100`,
-    )
-    .all();
+  const nowIso = new Date().toISOString();
+  const rows = opts.includeDisabled
+    ? db
+        .prepare(
+          `SELECT id, bot_id, capability, level, match_condition_json, promoted_from_ticket_id, enabled, created_at, expires_at
+           FROM policy_rules ORDER BY created_at DESC LIMIT 100`,
+        )
+        .all()
+    : db
+        .prepare(
+          `SELECT id, bot_id, capability, level, match_condition_json, promoted_from_ticket_id, enabled, created_at, expires_at
+           FROM policy_rules WHERE enabled = 1 AND (expires_at IS NULL OR expires_at > ?) ORDER BY created_at DESC LIMIT 100`,
+        )
+        .all(nowIso);
   return rows.map((r) => ({
     id: r.id,
     botId: r.bot_id,

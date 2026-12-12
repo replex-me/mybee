@@ -359,23 +359,40 @@ export async function listUnreadViaHimalaya({ cfg = {}, limit = 10, execFileFn, 
   const runFn = execFileFn || runCliNoShell;
   const max = Math.max(1, Math.min(25, Number(limit || 10)));
   const folder = sanitizeHeaderSingleLine(cfg?.mail?.himalayaFolder || "INBOX", "folder");
-  const args = ["envelope", "list", `--folder=${folder}`, "--page=1", `--page-size=${max}`, "--output=json"];
-  if (cfg?.mail?.himalayaAccount) {
-    args.push(`--account=${sanitizeHeaderSingleLine(cfg.mail.himalayaAccount, "account")}`);
+  const unread = [];
+  const seenIds = new Set();
+
+  for (let page = 1; page <= 5 && unread.length < max; page++) {
+    const args = ["envelope", "list", `--folder=${folder}`, `--page=${page}`, `--page-size=${max}`, "--output=json"];
+    if (cfg?.mail?.himalayaAccount) {
+      args.push(`--account=${sanitizeHeaderSingleLine(cfg.mail.himalayaAccount, "account")}`);
+    }
+    const { stdout } = await runFn(bin, args, {
+      env: buildSanitizedCliEnv(cfg),
+      timeoutMs: 15000,
+    });
+    const parsed = parseJsonSafe(stdout);
+    const arr = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.envelopes) ? parsed.envelopes : [];
+    let addedOnPage = 0;
+    for (const m of arr) {
+      const msg = {
+        id: String(m?.id || ""),
+        from: typeof m?.from === "object" && m.from ? String(m.from.addr || m.from.name || "") : String(m?.from || ""),
+        subject: String(m?.subject || ""),
+        date: String(m?.date || ""),
+        flags: Array.isArray(m?.flags) ? m.flags.map(String) : [],
+      };
+      if (msg.id && seenIds.has(msg.id)) continue;
+      if (msg.id) seenIds.add(msg.id);
+      addedOnPage += 1;
+      if (!msg.flags.some((f) => f.toLowerCase() === "seen")) {
+        unread.push(msg);
+        if (unread.length >= max) break;
+      }
+    }
+    if (arr.length < max || addedOnPage === 0) break;
   }
-  const { stdout } = await runFn(bin, args, {
-    env: buildSanitizedCliEnv(cfg),
-    timeoutMs: 15000,
-  });
-  const parsed = parseJsonSafe(stdout);
-  const arr = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.envelopes) ? parsed.envelopes : [];
-  return arr.slice(0, max).map((m) => ({
-    id: String(m?.id || ""),
-    from: typeof m?.from === "object" && m.from ? String(m.from.addr || m.from.name || "") : String(m?.from || ""),
-    subject: String(m?.subject || ""),
-    date: String(m?.date || ""),
-    flags: Array.isArray(m?.flags) ? m.flags.map(String) : [],
-  }));
+  return unread.slice(0, max);
 }
 
 export async function sendMailViaHimalaya({ cfg = {}, from, to, subject, body, execFileFn, resolveBinFn } = {}) {
@@ -410,7 +427,15 @@ export async function sendMailViaHimalaya({ cfg = {}, from, to, subject, body, e
 export async function listCalendarViaGws({ cfg = {}, date = "", days = 7, execFileFn, resolveBinFn } = {}) {
   const bin = getBinOrThrow("gws", cfg?.calendar?.gwsBin || cfg?.mail?.gwsBin, { execFileFn, resolveBinFn });
   const runFn = execFileFn || runCliNoShell;
-  const args = ["calendar", "+agenda", `--days=${Math.max(1, Math.min(31, Number(days) || 7))}`, "--format=json"];
+  let effectiveDays = Number(days) || 7;
+  if (date && /^\d{4}-\d{2}-\d{2}/.test(String(date).trim())) {
+    const targetMs = Date.parse(`${String(date).trim().slice(0, 10)}T23:59:59Z`);
+    if (Number.isFinite(targetMs)) {
+      const deltaDays = Math.ceil((targetMs - Date.now()) / 86_400_000) + 1;
+      if (deltaDays > effectiveDays) effectiveDays = deltaDays;
+    }
+  }
+  const args = ["calendar", "+agenda", `--days=${Math.max(1, Math.min(365, effectiveDays))}`, "--format=json"];
   const calId = cfg?.calendar?.calendarId || "";
   if (calId && calId !== "primary") {
     args.push(`--calendar=${sanitizeHeaderSingleLine(calId, "calendarId")}`);

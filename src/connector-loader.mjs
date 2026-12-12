@@ -49,6 +49,62 @@ const FORBIDDEN_SHELL_BASENAMES = new Set([
  * @param {{ db?: import('node:sqlite').DatabaseSync, allowUnapproved?: boolean, fetchFn?: Function, execFileFn?: Function, resolveHost?: Function }} [opts]
  * @returns {{ capabilities: Array<object>, statuses: Array<object>, fileSha256: string, pendingReapproval: boolean, error: string }}
  */
+export function readConnectorsFileSafely(filePath) {
+  if (!filePath || !fs.existsSync(filePath)) {
+    return { exists: false, rawText: "", fileSha256: "" };
+  }
+  const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0);
+  let fd = null;
+  try {
+    try {
+      fd = fs.openSync(filePath, flags);
+    } catch (err) {
+      if (err?.code === "ELOOP") {
+        throw new Error("connectors.json must be a regular file (symlinks forbidden).");
+      }
+      throw err;
+    }
+    const st = fs.fstatSync(fd);
+    if (!st.isFile()) {
+      throw new Error("connectors.json must be a regular file (symlinks forbidden).");
+    }
+    if ((st.mode & 0o022) !== 0) {
+      throw new Error("connectors.json must not be group-writable or world-writable (use chmod 600).");
+    }
+    if (typeof process.getuid === "function") {
+      const uid = process.getuid();
+      if (st.uid !== uid && st.uid !== 0) {
+        throw new Error("connectors.json owner must match the running user or root.");
+      }
+    }
+    if (st.size > MAX_CONNECTORS_BYTES) {
+      throw new Error("connectors.json exceeds 256KB limit.");
+    }
+    const chunks = [];
+    let total = 0;
+    const chunkBuf = Buffer.alloc(16384);
+    while (true) {
+      const n = fs.readSync(fd, chunkBuf, 0, chunkBuf.length, null);
+      if (n <= 0) break;
+      total += n;
+      if (total > MAX_CONNECTORS_BYTES) {
+        throw new Error("connectors.json exceeds 256KB limit.");
+      }
+      chunks.push(Buffer.from(chunkBuf.subarray(0, n)));
+    }
+    const rawText = Buffer.concat(chunks, total).toString("utf8");
+    return { exists: true, rawText, fileSha256: sha256Hex(rawText) };
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close failure
+      }
+    }
+  }
+}
+
 export function loadConnectorsFromFile(filePath, opts = {}) {
   if (!filePath || !fs.existsSync(filePath)) {
     return { capabilities: [], statuses: [], fileSha256: "", pendingReapproval: false, error: "" };
@@ -57,24 +113,12 @@ export function loadConnectorsFromFile(filePath, opts = {}) {
   let rawText = "";
   let fileSha256 = "";
   try {
-    const lstat = fs.lstatSync(filePath);
-    if (lstat.isSymbolicLink() || !lstat.isFile()) {
-      throw new Error("connectors.json must be a regular file (symlinks forbidden).");
+    const safeFile = readConnectorsFileSafely(filePath);
+    if (!safeFile.exists) {
+      return { capabilities: [], statuses: [], fileSha256: "", pendingReapproval: false, error: "" };
     }
-    if ((lstat.mode & 0o022) !== 0) {
-      throw new Error("connectors.json must not be group-writable or world-writable (use chmod 600).");
-    }
-    if (typeof process.getuid === "function") {
-      const uid = process.getuid();
-      if (lstat.uid !== uid && lstat.uid !== 0) {
-        throw new Error("connectors.json owner must match the running user or root.");
-      }
-    }
-    if (lstat.size > MAX_CONNECTORS_BYTES) {
-      throw new Error("connectors.json exceeds 256KB limit.");
-    }
-    rawText = fs.readFileSync(filePath, "utf8");
-    fileSha256 = sha256Hex(rawText);
+    rawText = safeFile.rawText;
+    fileSha256 = safeFile.fileSha256;
   } catch (err) {
     return {
       capabilities: [],
@@ -110,27 +154,41 @@ export function loadConnectorsFromFile(filePath, opts = {}) {
 
   const db = opts.db;
   let pendingReapproval = false;
-  if (db) {
-    const existingRow = db.prepare(`SELECT value FROM kv_meta WHERE key = 'connectors_approved_sha256'`).get();
-    if (!existingRow) {
-      if (opts.readOnly) {
-        if (!opts.allowUnapproved) pendingReapproval = true;
-      } else {
-        db.prepare(
-          `INSERT INTO kv_meta (key, value, updated_at) VALUES ('connectors_approved_sha256', ?, ?)
-           ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
-        ).run(fileSha256, new Date().toISOString());
-        recordAudit(db, "system", "CONNECTORS_INITIAL_APPROVED", filePath, { sha256: fileSha256 });
+  let approvalStatus = "approved";
+  if (opts.approvalUnknown) {
+    approvalStatus = "unknown";
+    pendingReapproval = !opts.allowUnapproved;
+  } else if (db) {
+    try {
+      const existingRow = db.prepare(`SELECT value FROM kv_meta WHERE key = 'connectors_approved_sha256'`).get();
+      if (!existingRow) {
+        if (opts.readOnly) {
+          approvalStatus = "pending";
+          if (!opts.allowUnapproved) pendingReapproval = true;
+        } else {
+          db.prepare(
+            `INSERT INTO kv_meta (key, value, updated_at) VALUES ('connectors_approved_sha256', ?, ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+          ).run(fileSha256, new Date().toISOString());
+          recordAudit(db, "system", "CONNECTORS_INITIAL_APPROVED", filePath, { sha256: fileSha256 });
+        }
+      } else if (existingRow.value !== fileSha256 && !opts.allowUnapproved) {
+        approvalStatus = "pending";
+        pendingReapproval = true;
+        if (!opts.readOnly) {
+          recordAudit(db, "system", "CONNECTORS_HASH_MISMATCH_BLOCKED", filePath, {
+            expectedSha256: existingRow.value,
+            actualSha256: fileSha256,
+          });
+        }
       }
-    } else if (existingRow.value !== fileSha256 && !opts.allowUnapproved) {
-      pendingReapproval = true;
-      if (!opts.readOnly) {
-        recordAudit(db, "system", "CONNECTORS_HASH_MISMATCH_BLOCKED", filePath, {
-          expectedSha256: existingRow.value,
-          actualSha256: fileSha256,
-        });
-      }
+    } catch {
+      approvalStatus = "unknown";
+      pendingReapproval = !opts.allowUnapproved;
     }
+  } else if (opts.readOnly && !opts.allowUnapproved) {
+    approvalStatus = "unknown";
+    pendingReapproval = true;
   }
 
   const capabilities = [];
@@ -173,7 +231,7 @@ export function loadConnectorsFromFile(filePath, opts = {}) {
     }
   }
 
-  return { capabilities, statuses, fileSha256, pendingReapproval, error: "" };
+  return { capabilities, statuses, fileSha256, pendingReapproval, approvalStatus, error: "" };
 }
 
 /**

@@ -1,6 +1,6 @@
-// Minimal PWA Service Worker for MyBee v0.3.0.
+// Minimal PWA Service Worker for MyBee v0.3.1.
 // Caches ONLY public static shell assets (network-first). Never caches API/auth/SSE/MCP traffic.
-const CACHE_NAME = "mybee-shell-v0.3.0";
+const CACHE_NAME = "mybee-shell-v0.3.1";
 const PUBLIC_SHELL_PATHS = new Set([
   "/",
   "/index.html",
@@ -33,7 +33,13 @@ self.addEventListener("activate", (event) => {
   event.waitUntil(
     caches
       .keys()
-      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k))))
+      .then((keys) =>
+        Promise.all(
+          keys
+            .filter((k) => (k.startsWith("mybee-") || k.startsWith("agent-kernel-")) && k !== CACHE_NAME)
+            .map((k) => caches.delete(k)),
+        ),
+      )
       .catch(() => {})
       .then(() => self.clients.claim()),
   );

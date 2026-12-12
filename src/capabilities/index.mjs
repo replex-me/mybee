@@ -1,3 +1,4 @@
+import { httpError } from "../shared.mjs";
 import { createCalendarCapabilities } from "./calendar.mjs";
 import { createDigestCapabilities } from "./digest.mjs";
 import { createFileCapabilities } from "./files.mjs";
@@ -47,24 +48,24 @@ export function buildCapabilityRegistry(opts = {}) {
 export function validateCapabilityInput(cap, input) {
   if (input === null || input === undefined) {
     if (cap.schema?.required?.length) {
-      throw new Error(`Missing required parameters for ${cap.name}`);
+      throw httpError(400, `Missing required parameters for ${cap.name}`);
     }
     return {};
   }
   if (typeof input !== "object" || Array.isArray(input)) {
-    throw new Error(`Parameters for ${cap.name} must be an object.`);
+    throw httpError(400, `Parameters for ${cap.name} must be an object.`);
   }
   const props = cap.schema?.properties || {};
   const clean = {};
   for (const key of Object.keys(input)) {
     if (key === "__proto__" || key === "constructor" || key === "prototype") {
-      throw new Error(`Forbidden key in payload: ${key}`);
+      throw httpError(400, `Forbidden key in payload: ${key}`);
     }
     if (cap.schema?.additionalProperties !== false && !Object.hasOwn(props, key)) {
       // Fall through if schema explicitly allows extra properties; by default treat as closed
     }
     if (!Object.hasOwn(props, key)) {
-      throw new Error(`Unknown parameter '${key}' for ${cap.name}`);
+      throw httpError(400, `Unknown parameter '${key}' for ${cap.name}`);
     }
     const spec = props[key];
     const val = input[key];
@@ -76,7 +77,7 @@ export function validateCapabilityInput(cap, input) {
   const required = cap.schema?.required || [];
   for (const reqKey of required) {
     if (!Object.hasOwn(clean, reqKey) || clean[reqKey] === "") {
-      throw new Error(`Missing required field '${reqKey}' for ${cap.name}`);
+      throw httpError(400, `Missing required field '${reqKey}' for ${cap.name}`);
     }
   }
   if (typeof cap.validate === "function") {
@@ -85,43 +86,58 @@ export function validateCapabilityInput(cap, input) {
   return clean;
 }
 
+function assertNumberBounds(capName, key, val, spec) {
+  if (typeof spec?.minimum === "number" && val < spec.minimum) {
+    throw httpError(400, `Field '${key}' for ${capName} must be >= ${spec.minimum}.`);
+  }
+  if (typeof spec?.maximum === "number" && val > spec.maximum) {
+    throw httpError(400, `Field '${key}' for ${capName} must be <= ${spec.maximum}.`);
+  }
+}
+
 function assertSchemaType(capName, key, val, spec) {
   const expected = typeof spec === "string" ? spec : spec?.type;
   if (!expected) return;
   if (expected === "string") {
-    if (typeof val !== "string") throw new Error(`Field '${key}' for ${capName} must be a string.`);
+    if (typeof val !== "string") throw httpError(400, `Field '${key}' for ${capName} must be a string.`);
     if (Array.isArray(spec?.enum) && !spec.enum.includes(val)) {
-      throw new Error(`Field '${key}' for ${capName} must be one of: ${spec.enum.join(", ")}`);
+      throw httpError(400, `Field '${key}' for ${capName} must be one of: ${spec.enum.join(", ")}`);
     }
     if (Number.isInteger(spec?.minLength) && val.length < spec.minLength) {
-      throw new Error(`Field '${key}' for ${capName} is shorter than minLength ${spec.minLength}.`);
+      throw httpError(400, `Field '${key}' for ${capName} is shorter than minLength ${spec.minLength}.`);
     }
     if (Number.isInteger(spec?.maxLength) && val.length > spec.maxLength) {
-      throw new Error(`Field '${key}' for ${capName} exceeds maxLength ${spec.maxLength}.`);
+      throw httpError(400, `Field '${key}' for ${capName} exceeds maxLength ${spec.maxLength}.`);
     }
     if (typeof spec?.pattern === "string" && spec.pattern) {
       if (spec.pattern.length > 200) {
-        throw new Error(`Schema pattern too long for ${capName}.${key}`);
+        throw httpError(400, `Schema pattern too long for ${capName}.${key}`);
       }
       const re = new RegExp(spec.pattern);
       if (!re.test(val)) {
-        throw new Error(`Field '${key}' for ${capName} does not match required pattern.`);
+        throw httpError(400, `Field '${key}' for ${capName} does not match required pattern.`);
       }
     }
   } else if (expected === "number") {
     if (typeof val !== "number" || !Number.isFinite(val)) {
-      throw new Error(`Field '${key}' for ${capName} must be a finite number.`);
+      throw httpError(400, `Field '${key}' for ${capName} must be a finite number.`);
     }
+    assertNumberBounds(capName, key, val, spec);
   } else if (expected === "integer") {
     if (typeof val !== "number" || !Number.isInteger(val)) {
-      throw new Error(`Field '${key}' for ${capName} must be an integer.`);
+      throw httpError(400, `Field '${key}' for ${capName} must be an integer.`);
     }
+    assertNumberBounds(capName, key, val, spec);
   } else if (expected === "boolean") {
-    if (typeof val !== "boolean") throw new Error(`Field '${key}' for ${capName} must be a boolean.`);
+    if (typeof val !== "boolean") throw httpError(400, `Field '${key}' for ${capName} must be a boolean.`);
+  } else if (expected === "object") {
+    if (typeof val !== "object" || val === null || Array.isArray(val)) {
+      throw httpError(400, `Field '${key}' for ${capName} must be an object.`);
+    }
   } else if (expected === "array") {
-    if (!Array.isArray(val)) throw new Error(`Field '${key}' for ${capName} must be an array.`);
+    if (!Array.isArray(val)) throw httpError(400, `Field '${key}' for ${capName} must be an array.`);
     if (spec?.items?.type === "string" && val.some((x) => typeof x !== "string")) {
-      throw new Error(`Field '${key}' items for ${capName} must all be strings.`);
+      throw httpError(400, `Field '${key}' items for ${capName} must all be strings.`);
     }
   }
 }

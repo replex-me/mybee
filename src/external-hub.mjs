@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import { localDayStartIso, sha256Hex, timingSafeEqualStr } from "./config.mjs";
-import { recordAudit, runInTx } from "./db.mjs";
+import { isGlobalKillActive, recordAudit, runInTx } from "./db.mjs";
 import {
   dispatchJsonRpcWithBatch,
   dispatchMcpCommon,
@@ -112,10 +112,19 @@ export function createExternalBot(db, spec, opts = {}) {
   if (!name) throw httpError(400, "External bot name is required.");
   const label = sanitizeLine(spec?.label || "", 60);
   const allowedScopes = normalizeScopeList(spec?.allowedScopes, id);
+  if (spec?.includeGlobal !== undefined && typeof spec.includeGlobal !== "boolean") {
+    throw httpError(400, "includeGlobal must be a boolean.");
+  }
   const includeGlobal = Boolean(spec?.includeGlobal);
   const allowedTools = normalizeToolList(spec?.allowedTools);
+  if (spec?.allowedCapabilities !== undefined && !Array.isArray(spec.allowedCapabilities)) {
+    throw httpError(400, "allowedCapabilities must be an array of capability names.");
+  }
   const allowedCapabilities = normalizeCapabilityList(spec?.allowedCapabilities, opts.registry || null);
   const dailyProposalCap = normalizeCapInt(spec?.dailyProposalCap, 10, 1, 100);
+  if (spec?.enabled !== undefined && typeof spec.enabled !== "boolean") {
+    throw httpError(400, "enabled must be a boolean.");
+  }
   const enabled = spec?.enabled !== undefined ? (spec.enabled ? 1 : 0) : 1;
 
   const rawToken = `mb_ext_${crypto.randomBytes(32).toString("hex")}`;
@@ -208,16 +217,25 @@ export function updateExternalBot(db, id, patch, opts = {}) {
     const nextLabel = patch?.label !== undefined ? sanitizeLine(patch.label, 60) : existing.label;
     const nextScopes =
       patch?.allowedScopes !== undefined ? normalizeScopeList(patch.allowedScopes, id) : safeParseJson(existing.allowed_scopes_json, []);
+    if (patch?.includeGlobal !== undefined && typeof patch.includeGlobal !== "boolean") {
+      throw httpError(400, "includeGlobal must be a boolean.");
+    }
     const nextIncludeGlobal =
       patch?.includeGlobal !== undefined ? (patch.includeGlobal ? 1 : 0) : existing.include_global;
     const nextTools =
       patch?.allowedTools !== undefined ? normalizeToolList(patch.allowedTools) : safeParseJson(existing.allowed_tools_json, DEFAULT_EXT_TOOLS);
+    if (patch?.allowedCapabilities !== undefined && !Array.isArray(patch.allowedCapabilities)) {
+      throw httpError(400, "allowedCapabilities must be an array of capability names.");
+    }
     const nextCaps =
       patch?.allowedCapabilities !== undefined
         ? normalizeCapabilityList(patch.allowedCapabilities, opts.registry || null)
         : safeParseJson(existing.allowed_capabilities_json, []);
     const nextDailyCap =
       patch?.dailyProposalCap !== undefined ? normalizeCapInt(patch.dailyProposalCap, 10, 1, 100) : existing.daily_proposal_cap;
+    if (patch?.enabled !== undefined && typeof patch.enabled !== "boolean") {
+      throw httpError(400, "enabled must be a boolean.");
+    }
     const nextEnabled = patch?.enabled !== undefined ? (patch.enabled ? 1 : 0) : existing.enabled;
     const now = new Date().toISOString();
 
@@ -367,8 +385,8 @@ export async function handleExternalHubMcp(payload, ctx) {
   });
 }
 
-async function handleSingleExternalRpc(rpc, { extBot, db, broker, gma, vault, registry, onEvent }) {
-  const common = dispatchMcpCommon(rpc, { name: "mybee-external-hub", version: "0.3.0" });
+async function handleSingleExternalRpc(rpc, { extBot, db, broker, gma, vault, registry, onEvent, authHeader = "" }) {
+  const common = dispatchMcpCommon(rpc, { name: "mybee-external-hub", version: "0.3.1" });
   if (common.handled) return common.response;
   const { id, method, params } = common;
 
@@ -383,8 +401,8 @@ async function handleSingleExternalRpc(rpc, { extBot, db, broker, gma, vault, re
       const toolName = String(params?.name || "");
       const args = params?.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments) ? params.arguments : {};
 
-      // Re-verify live external bot permissions at call time (closes stale client tool-list caching)
-      const liveBot = getExternalBot(db, extBot.id);
+      // Re-verify live external bot credentials and permissions at call time (closes stale client tool-list caching)
+      const liveBot = authHeader ? authenticateExternalBot(db, authHeader, { touch: false }) : getExternalBot(db, extBot.id);
       if (!liveBot || !liveBot.enabled || liveBot.revokedAt) {
         throw httpError(403, `External bot '${extBot.id}' is disabled or revoked.`);
       }
@@ -392,8 +410,7 @@ async function handleSingleExternalRpc(rpc, { extBot, db, broker, gma, vault, re
         throw httpError(403, `Tool '${toolName}' is not enabled for external bot '${liveBot.id}'.`);
       }
 
-      const globalKilled =
-        db.prepare(`SELECT COUNT(*) AS cnt FROM bots WHERE killed = 1 AND killed_by = 'global'`).get()?.cnt > 0;
+      const globalKilled = isGlobalKillActive(db);
       const proxyKilled = db.prepare(`SELECT killed FROM bots WHERE id = ?`).get(`ext-${liveBot.id}`)?.killed === 1;
       const halted = globalKilled || proxyKilled;
 
@@ -406,7 +423,7 @@ async function handleSingleExternalRpc(rpc, { extBot, db, broker, gma, vault, re
       if (toolName === "hub_status") {
         result = handleHubStatus(db, liveBot, halted, globalKilled);
       } else if (toolName === "hub_recall_principles") {
-        result = await handleHubRecallPrinciples(db, gma, vault, liveBot, args);
+        result = await handleHubRecallPrinciples(db, gma, vault, liveBot, args, authHeader);
       } else if (toolName === "hub_propose_action") {
         result = handleHubProposeAction(broker, liveBot, args);
       } else if (toolName === "hub_add_briefing") {
@@ -467,9 +484,15 @@ function handleHubStatus(db, extBot, halted, globalKilled) {
   };
 }
 
-async function handleHubRecallPrinciples(db, gma, vault, extBot, args) {
+async function handleHubRecallPrinciples(db, gma, vault, extBot, args, authHeader = "") {
   const topK = Math.max(1, Math.min(12, Math.floor(Number(args.limit || 8) || 8)));
-  const query = sanitizeLine(args.query || "", 300);
+  const rawQuery = String(args.query || "");
+  const redactedQuery = vault?.redactSearchQuery
+    ? String(vault.redactSearchQuery(rawQuery))
+    : vault
+      ? String(vault.redactOutput(rawQuery))
+      : rawQuery;
+  const query = sanitizeLine(redactedQuery, 300);
   const since24h = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
 
   const recall = await gma.recallContext({
@@ -483,39 +506,83 @@ async function handleHubRecallPrinciples(db, gma, vault, extBot, args) {
     includeGlobal: extBot.includeGlobal,
   });
 
+  // Re-verify live token & permissions AFTER async remote recall to close rotation/revocation race window
+  const latestBot = authHeader ? authenticateExternalBot(db, authHeader, { touch: false }) : getExternalBot(db, extBot.id);
+  if (!latestBot || !latestBot.enabled || latestBot.revokedAt) {
+    throw httpError(401, `External bot '${extBot.id}' credentials rotated, disabled, or revoked.`);
+  }
+  if (!latestBot.allowedTools.includes("hub_recall_principles")) {
+    throw httpError(403, `Tool 'hub_recall_principles' is not enabled for external bot '${latestBot.id}'.`);
+  }
+  const liveGlobalKill = isGlobalKillActive(db);
+  const liveProxyKill = db.prepare(`SELECT killed FROM bots WHERE id = ?`).get(`ext-${latestBot.id}`)?.killed === 1;
+  if (liveGlobalKill || liveProxyKill) {
+    throw httpError(409, "MyBee kill switch is active; external hub reads and proposals are halted.");
+  }
+
+  const allowedSet = new Set([
+    ...latestBot.allowedScopes,
+    ...(latestBot.includeGlobal ? ["global"] : []),
+  ]);
+  const filteredItems = (recall.items || []).filter((m) => {
+    if (!allowedSet.has(m.scope)) return false;
+    if (!latestBot.includeGlobal && m.origin && m.origin !== "local") return false;
+    return true;
+  });
+  const allowedIds = new Set(filteredItems.map((m) => m.id));
+  const filteredConflicts = (recall.conflicts || []).filter(
+    (c) => (!c.aId || allowedIds.has(c.aId)) && (!c.bId || allowedIds.has(c.bId)),
+  );
+
   const decisionRows = db
     .prepare(
-      `SELECT id, capability, title, summary, status, decision_reason, decided_at, created_at
+      `SELECT id, capability, title, summary, display_title, display_summary, status, decision_reason, decided_at, created_at
        FROM action_tickets
-       WHERE external_bot_id = ? AND status IN ('executed', 'rejected', 'failed') AND COALESCE(decided_at, created_at) >= ?
+       WHERE external_bot_id = ? AND status IN ('executed', 'rejected', 'failed', 'outcome_unknown') AND COALESCE(decided_at, created_at) >= ?
        ORDER BY COALESCE(decided_at, created_at) DESC
        LIMIT 10`,
     )
-    .all(extBot.id, since24h);
+    .all(latestBot.id, since24h);
 
   const recentDecisions = decisionRows.map((d) => ({
     ticketId: d.id,
     capability: d.capability,
-    title: d.title,
-    summary: d.summary,
+    title:
+      d.display_title !== null && d.display_title !== undefined
+        ? d.display_title
+        : d.title
+          ? "[REDACTED_LEGACY_UNVERIFIED]"
+          : "",
+    summary:
+      d.display_summary !== null && d.display_summary !== undefined
+        ? d.display_summary
+        : d.summary
+          ? "[REDACTED_LEGACY_UNVERIFIED]"
+          : "",
     status: d.status,
     decisionReason: d.decision_reason || "",
     decidedAt: d.decided_at || d.created_at,
   }));
 
+  const rawMapped = filteredItems.map((m) => ({
+    id: m.id,
+    kind: m.kind,
+    scope: m.scope,
+    condition: m.condition || "",
+    text: m.text,
+    matchReason: m.matchReason || "",
+  }));
+  const safePrinciples = gma?.redactMemoriesForDisplay ? gma.redactMemoriesForDisplay(rawMapped) : rawMapped;
+  const safeConflicts = gma?.redactMemoriesForDisplay
+    ? gma.redactMemoriesForDisplay(filteredConflicts)
+    : filteredConflicts;
+
   return vault.redactOutput({
-    botId: extBot.id,
-    scopes: extBot.allowedScopes,
-    includeGlobal: extBot.includeGlobal,
-    principles: recall.items.map((m) => ({
-      id: m.id,
-      kind: m.kind,
-      scope: m.scope,
-      condition: m.condition || "",
-      text: m.text,
-      matchReason: m.matchReason || "",
-    })),
-    conflicts: recall.conflicts || [],
+    botId: latestBot.id,
+    scopes: latestBot.allowedScopes,
+    includeGlobal: latestBot.includeGlobal,
+    principles: safePrinciples,
+    conflicts: safeConflicts,
     recentDecisions,
   });
 }
@@ -548,21 +615,29 @@ function handleHubProposeAction(broker, extBot, args) {
   };
 }
 
+function redactBeforeClip(vault, raw) {
+  const s = String(raw ?? "");
+  if (!s || !vault) return s;
+  return String(vault.redactSearchQuery ? vault.redactSearchQuery(s) : vault.redactOutput(s));
+}
+
 function handleHubAddBriefing(db, vault, extBot, args, onEvent) {
-  const title = sanitizeLine(args.title || "", 140);
-  const summary = String(vault ? vault.redactOutput(String(args.summary || "")) : args.summary || "")
-    .trim()
-    .slice(0, 2000);
+  const title = sanitizeLine(redactBeforeClip(vault, args.title || ""), 140);
+  const summary = redactBeforeClip(vault, args.summary || "").trim().slice(0, 2000);
   if (!title || !summary) {
     throw httpError(400, "title and summary are required.");
   }
-  const slot = args.slot === "evening" ? "evening" : "morning";
+  const rawSlot = args.slot === undefined || args.slot === null || args.slot === "" ? "morning" : String(args.slot).trim();
+  if (rawSlot !== "morning" && rawSlot !== "evening") {
+    throw httpError(400, `Invalid briefing slot '${rawSlot}' (must be 'morning' or 'evening').`);
+  }
+  const slot = rawSlot;
   const dayStart = localDayStartIso();
   const proxyBotId = `ext-${extBot.id}`;
 
   let suggestedActionJson = null;
   if (args.suggestedPrompt && typeof args.suggestedPrompt === "string") {
-    const cleanPrompt = sanitizeLine(vault ? vault.redactOutput(args.suggestedPrompt) : args.suggestedPrompt, 400);
+    const cleanPrompt = sanitizeLine(redactBeforeClip(vault, args.suggestedPrompt), 400);
     if (cleanPrompt) {
       suggestedActionJson = JSON.stringify({ label: "MyBee로 실행하기", prompt: cleanPrompt });
     }
@@ -599,7 +674,7 @@ function handleHubAddBriefing(db, vault, extBot, args, onEvent) {
 }
 
 function handleHubProposeMemory(gma, vault, extBot, args, onEvent) {
-  const cleanText = sanitizeLine(vault ? vault.redactOutput(String(args.text || "")) : args.text || "", 500);
+  const cleanText = sanitizeLine(redactBeforeClip(vault, args.text || ""), 500);
   if (!cleanText) throw httpError(400, "text is required.");
 
   const requestedScope = String(args.scope || "").trim();
@@ -610,7 +685,7 @@ function handleHubProposeMemory(gma, vault, extBot, args, onEvent) {
   }
   const allowedKinds = new Set(["observation", "preference", "rule", "procedure", "question"]);
   const kind = allowedKinds.has(String(args.kind || "").toLowerCase()) ? String(args.kind).toLowerCase() : "observation";
-  const condition = sanitizeLine(args.condition || "", 160);
+  const condition = sanitizeLine(redactBeforeClip(vault, args.condition || ""), 160);
 
   const mem = gma.proposeCandidate({
     scope: targetScope,

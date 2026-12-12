@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { localDayKey } from "./config.mjs";
-import { recordAudit, runInTx } from "./db.mjs";
+import { isGlobalKillActive, recordAudit, runInTx } from "./db.mjs";
 import { LEVELS } from "./policy.mjs";
 
 const BOT_ID_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
@@ -20,8 +20,108 @@ const BOT_ID_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
 export function loadBotsFromDir(db, botsDir, opts = {}) {
   if (!botsDir || !fs.existsSync(botsDir)) return [];
   const entries = fs.readdirSync(botsDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+  const resolvedBotsDir = path.resolve(botsDir);
   const loaded = [];
   const seenIds = new Set();
+  const skippedPaths = new Set();
+
+  const haltMatchingBotsOnInvalidLocalOnly = (filePath, spec, rawText) => {
+    const resolvedFile = path.resolve(filePath);
+    const fileDir = path.dirname(resolvedFile);
+    let candId = spec && typeof spec.id === "string" ? spec.id.trim().toLowerCase() : "";
+    if (!candId && rawText) {
+      const idMatch = String(rawText).match(/(?:^|[\s{,])["']?id["']?[ \t]*:[ \t]*["']?([a-z0-9][a-z0-9._-]{0,63})["']?/im);
+      if (idMatch) candId = idMatch[1].trim().toLowerCase();
+    }
+    const reqAllowCloud =
+      spec?.cli?.allow_cloud !== undefined
+        ? spec.cli.allow_cloud
+        : spec?.cli?.allowCloud !== undefined
+          ? spec.cli.allowCloud
+          : spec?.allow_cloud !== undefined
+            ? spec.allow_cloud
+            : spec?.allowCloud;
+    const rawHasInvalidLocalOnly = (() => {
+      const lines = String(rawText || "").split(/\r?\n/);
+      for (const rawLine of lines) {
+        const cleanLine = stripComment(rawLine).trim();
+        if (!cleanLine) continue;
+        if (/["']?allow_?[Cc]loud["']?/i.test(cleanLine)) {
+          if (!/(?:^|[\s{,])["']?allow_?[Cc]loud["']?[ \t]*:[ \t]*true(?=[ \t]*(?:[,}]|$))/i.test(cleanLine)) {
+            return true;
+          }
+        }
+      }
+      return false;
+    })();
+    const requestedLocalOnly =
+      (reqAllowCloud !== undefined && reqAllowCloud !== true) ||
+      ((!spec || reqAllowCloud === undefined) && rawHasInvalidLocalOnly);
+    const nowIso = new Date().toISOString();
+    const haltStmt = db.prepare(
+      `UPDATE bots
+       SET enabled = 0,
+           killed = 1,
+           killed_by = CASE WHEN killed = 1 AND killed_by IN ('global', 'individual') THEN killed_by ELSE 'invalid_config' END,
+           was_enabled_before_kill = CASE WHEN killed = 1 AND killed_by IN ('global', 'individual') THEN was_enabled_before_kill ELSE 0 END,
+           cli_primary = 'ollama',
+           cli_fallback = '',
+           config_json = ?,
+           updated_at = ?
+       WHERE id = ?`,
+    );
+    for (const r of db.prepare(`SELECT id, enabled, killed, killed_by, was_enabled_before_kill, config_json FROM bots`).all()) {
+      if (seenIds.has(r.id)) continue;
+      let cfg = {};
+      try {
+        cfg = JSON.parse(r.config_json || "{}");
+      } catch {
+        cfg = {};
+      }
+      if (cfg?.externalProxy === true) continue;
+      if (r.id.startsWith("ext-")) {
+        const extId = r.id.slice(4);
+        let hasExtRow = null;
+        try {
+          hasExtRow = db.prepare(`SELECT id FROM external_bots WHERE id = ?`).get(extId);
+        } catch (err) {
+          if (!String(err?.message || "").includes("no such table")) throw err;
+        }
+        if (hasExtRow) continue;
+      }
+      const src = cfg?.sourcePath ? path.resolve(cfg.sourcePath) : "";
+      const sameBotSubdir = Boolean(src && fileDir !== resolvedBotsDir && path.dirname(src) === fileDir);
+      const ownedByOtherLiveFile = Boolean(src && src !== resolvedFile && !sameBotSubdir && fs.existsSync(src));
+      const ownsThisFile = Boolean((src && src === resolvedFile) || sameBotSubdir);
+      const matchesById = Boolean(candId && r.id === candId && !ownedByOtherLiveFile && requestedLocalOnly);
+      if (ownsThisFile || matchesById) {
+        const preInvalidState = cfg?.invalidLocalOnlyConfig
+          ? cfg.preInvalidState || null
+          : {
+              enabled: r.enabled ? 1 : 0,
+              killed: r.killed ? 1 : 0,
+              killedBy: String(r.killed_by || ""),
+              wasEnabledBeforeKill: r.was_enabled_before_kill ? 1 : 0,
+            };
+        const nextCfg = {
+          ...cfg,
+          allowCloud: false,
+          invalidLocalOnlyConfig: true,
+          ...(preInvalidState ? { preInvalidState } : {}),
+          runtime:
+            cfg?.runtime && typeof cfg.runtime === "object"
+              ? { ...cfg.runtime, adapter: "native", provider: "ollama" }
+              : cfg?.runtime || null,
+        };
+        haltStmt.run(JSON.stringify(nextCfg), nowIso, r.id);
+        try {
+          recordAudit(db, "system", "BOT_LOCAL_ONLY_HALTED_ON_INVALID_CONFIG", r.id, { filePath });
+        } catch {
+          // ignore audit errors if minimal test DB
+        }
+      }
+    }
+  };
 
   for (const ent of entries) {
     if (ent.isSymbolicLink()) continue;
@@ -39,10 +139,12 @@ export function loadBotsFromDir(db, botsDir, opts = {}) {
     }
     if (!filePath) continue;
 
+    let rawText = "";
+    let parsedSpec = null;
     try {
-      const rawText = fs.readFileSync(filePath, "utf8");
-      const spec = filePath.endsWith(".json") ? JSON.parse(rawText) : parseSimpleYaml(rawText);
-      const bot = normalizeBotSpec(spec, filePath, opts.workspaceRoot);
+      rawText = fs.readFileSync(filePath, "utf8");
+      parsedSpec = filePath.endsWith(".json") ? JSON.parse(rawText) : parseSimpleYaml(rawText);
+      const bot = normalizeBotSpec(parsedSpec, filePath, opts.workspaceRoot);
       if (seenIds.has(bot.id)) {
         throw new Error(`Duplicate bot id '${bot.id}' in ${filePath}`);
       }
@@ -50,15 +152,19 @@ export function loadBotsFromDir(db, botsDir, opts = {}) {
       seenIds.add(bot.id);
       loaded.push(getBot(db, bot.id));
     } catch (err) {
-      if (
-        err?.code === "EXT_PROXY_CONFLICT" ||
-        (err instanceof Error && err.message.startsWith("Cannot overwrite external bot proxy"))
-      ) {
-        console.error(`[mybee] skipping conflicting bot file '${filePath}': ${err.message}`);
+      haltMatchingBotsOnInvalidLocalOnly(filePath, parsedSpec, rawText);
+      const msg = err instanceof Error ? err.message : String(err);
+      const isSecurityViolation =
+        err?.code === "BOT_SECURITY_VIOLATION" ||
+        msg.includes("allow_cloud=false") ||
+        msg.includes("must not reside inside workspaceRoot");
+      if (!isSecurityViolation) {
+        skippedPaths.add(path.resolve(filePath));
+        console.error(`[mybee] skipping bot file '${filePath}': ${msg}`);
         try {
           recordAudit(db, "system", "BOT_LOAD_SKIPPED", path.basename(filePath), {
             filePath,
-            reason: err.message,
+            reason: msg,
           });
         } catch {
           // ignore audit errors if minimal test DB
@@ -66,6 +172,26 @@ export function loadBotsFromDir(db, botsDir, opts = {}) {
         continue;
       }
       throw err;
+    }
+  }
+
+  const existingRows = db.prepare(`SELECT id, enabled, config_json FROM bots`).all();
+  const nowIso = new Date().toISOString();
+  const disableStmt = db.prepare(
+    `UPDATE bots SET enabled = 0, was_enabled_before_kill = 0, updated_at = ? WHERE id = ? AND (enabled = 1 OR was_enabled_before_kill = 1)`,
+  );
+  for (const r of existingRows) {
+    if (seenIds.has(r.id)) continue;
+    let cfg = {};
+    try {
+      cfg = JSON.parse(r.config_json || "{}");
+    } catch {
+      cfg = {};
+    }
+    if (cfg?.externalProxy === true) continue;
+    const src = cfg?.sourcePath ? path.resolve(cfg.sourcePath) : "";
+    if (src && !skippedPaths.has(src) && (src === resolvedBotsDir || src.startsWith(resolvedBotsDir + path.sep))) {
+      disableStmt.run(nowIso, r.id);
     }
   }
 
@@ -79,11 +205,12 @@ export function loadBotsFromDir(db, botsDir, opts = {}) {
  */
 export function upsertBotDefinition(db, bot) {
   runInTx(db, () => {
-    const existing = db.prepare(`SELECT id, enabled, killed, config_sha256, config_json FROM bots WHERE id = ?`).get(bot.id);
+    const existing = db.prepare(`SELECT id, enabled, killed, killed_by, config_sha256, config_json FROM bots WHERE id = ?`).get(bot.id);
+    let existingCfg = null;
     if (existing?.config_json) {
       try {
-        const parsedExisting = JSON.parse(existing.config_json);
-        if (parsedExisting?.externalProxy === true) {
+        existingCfg = JSON.parse(existing.config_json);
+        if (existingCfg?.externalProxy === true) {
           const conflictErr = new Error(`Cannot overwrite external bot proxy '${bot.id}' with a local bot definition.`);
           conflictErr.code = "EXT_PROXY_CONFLICT";
           throw conflictErr;
@@ -109,8 +236,91 @@ export function upsertBotDefinition(db, bot) {
       }
     }
     const now = new Date().toISOString();
-    const enabledVal = existing ? existing.enabled : bot.enabled ? 1 : 0;
-    const killedVal = existing ? existing.killed : 0;
+    const recoverInvalidLocalOnly = Boolean(existing && existingCfg?.invalidLocalOnlyConfig === true);
+    let globalKilled = isGlobalKillActive(db);
+    if (recoverInvalidLocalOnly && globalKilled) {
+      let kvVal = null;
+      try {
+        kvVal = db.prepare(`SELECT value FROM kv_meta WHERE key = 'global_kill_active'`).get()?.value ?? null;
+      } catch {
+        kvVal = null;
+      }
+      if (kvVal === "0") {
+        const otherRealGlobal = db
+          .prepare(`SELECT config_json FROM bots WHERE killed = 1 AND killed_by = 'global' AND id != ?`)
+          .all(bot.id)
+          .some((r) => {
+            try {
+              return JSON.parse(r.config_json || "{}")?.invalidLocalOnlyConfig !== true;
+            } catch {
+              return true;
+            }
+          });
+        if (!otherRealGlobal) {
+          globalKilled = false;
+        }
+      }
+    }
+    const preState = recoverInvalidLocalOnly && existingCfg?.preInvalidState && typeof existingCfg.preInvalidState === "object"
+      ? existingCfg.preInvalidState
+      : null;
+    const liveIndividualKill = Boolean(
+      existing?.killed === 1 && existing?.killed_by && !["global", "invalid_config"].includes(existing.killed_by),
+    );
+    const keepIndividualKill =
+      liveIndividualKill || Boolean(preState?.killed && preState.killedBy && preState.killedBy !== "global");
+    const keptKilledBy = liveIndividualKill ? existing.killed_by : preState?.killedBy || "individual";
+    const enabledVal = existing
+      ? recoverInvalidLocalOnly
+        ? keepIndividualKill || globalKilled
+          ? 0
+          : preState
+            ? (preState.killedBy === "global" ? preState.wasEnabledBeforeKill : preState.enabled)
+              ? 1
+              : 0
+            : bot.enabled
+              ? 1
+              : 0
+        : existing.enabled
+      : globalKilled
+        ? 0
+        : bot.enabled
+          ? 1
+          : 0;
+    const killedVal = existing
+      ? recoverInvalidLocalOnly
+        ? keepIndividualKill || globalKilled
+          ? 1
+          : 0
+        : existing.killed
+      : globalKilled
+        ? 1
+        : 0;
+    const killedByVal = existing
+      ? recoverInvalidLocalOnly
+        ? keepIndividualKill
+          ? keptKilledBy
+          : globalKilled
+            ? "global"
+            : ""
+        : existing.killed_by || ""
+      : globalKilled
+        ? "global"
+        : "";
+    const wasEnabledVal =
+      recoverInvalidLocalOnly && globalKilled
+        ? keepIndividualKill
+          ? 0
+          : preState
+            ? (preState.killed ? preState.wasEnabledBeforeKill : preState.enabled)
+              ? 1
+              : 0
+            : bot.enabled
+              ? 1
+              : 0
+        : globalKilled && bot.enabled
+          ? 1
+          : 0;
 
     if (existing && existing.config_sha256 && existing.config_sha256 !== bot.configSha256) {
       recordAudit(db, "system", "BOT_CONFIG_CHANGED", bot.id, {
@@ -123,14 +333,16 @@ export function upsertBotDefinition(db, bot) {
       ...bot.config,
       capabilityLevels: applyCapabilityOverrides(db, bot.id, { ...(bot.config?.capabilityLevels || {}) }),
     };
+    delete mergedConfig.invalidLocalOnlyConfig;
+    delete mergedConfig.preInvalidState;
 
     db.prepare(
       `INSERT INTO bots (
         id, name, role, cli_primary, cli_fallback, schedule, filter_cmd,
         daily_run_cap, max_tool_calls, max_consecutive_errors,
         memory_scope, memory_top_k, output_mode, digest_slot,
-        enabled, killed, prerequisite, config_json, config_sha256, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        enabled, killed, killed_by, was_enabled_before_kill, prerequisite, config_json, config_sha256, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         name = excluded.name,
         role = excluded.role,
@@ -145,6 +357,10 @@ export function upsertBotDefinition(db, bot) {
         memory_top_k = excluded.memory_top_k,
         output_mode = excluded.output_mode,
         digest_slot = excluded.digest_slot,
+        enabled = CASE WHEN ? = 1 THEN excluded.enabled ELSE bots.enabled END,
+        killed = CASE WHEN ? = 1 THEN excluded.killed ELSE bots.killed END,
+        killed_by = CASE WHEN ? = 1 THEN excluded.killed_by ELSE bots.killed_by END,
+        was_enabled_before_kill = CASE WHEN ? = 1 THEN excluded.was_enabled_before_kill ELSE bots.was_enabled_before_kill END,
         prerequisite = excluded.prerequisite,
         config_json = excluded.config_json,
         config_sha256 = excluded.config_sha256,
@@ -166,10 +382,16 @@ export function upsertBotDefinition(db, bot) {
       bot.digestSlot,
       enabledVal,
       killedVal,
+      killedByVal,
+      wasEnabledVal,
       bot.prerequisite,
       JSON.stringify(mergedConfig),
       bot.configSha256,
       now,
+      recoverInvalidLocalOnly ? 1 : 0,
+      recoverInvalidLocalOnly ? 1 : 0,
+      recoverInvalidLocalOnly ? 1 : 0,
+      recoverInvalidLocalOnly ? 1 : 0,
     );
   });
 }
@@ -255,6 +477,11 @@ export function listBots(db, opts = {}) {
 }
 
 function normalizeBotSpec(spec, sourcePath, workspaceRoot = "") {
+  if (!spec || typeof spec !== "object" || Array.isArray(spec)) {
+    const invalidErr = new Error(`Bot specification in ${sourcePath} must be an object/mapping.`);
+    invalidErr.code = "BOT_SPEC_INVALID";
+    throw invalidErr;
+  }
   const id = String(spec.id || spec.name || path.basename(sourcePath).replace(/\.(ya?ml|json)$/i, ""))
     .trim()
     .toLowerCase();
@@ -279,7 +506,67 @@ function normalizeBotSpec(spec, sourcePath, workspaceRoot = "") {
     const wsReal = fs.realpathSync(workspaceRoot);
     const fReal = fs.existsSync(filterCmd) ? fs.realpathSync(filterCmd) : filterCmd;
     if (fReal === wsReal || fReal.startsWith(wsReal + path.sep)) {
-      throw new Error(`Filter script for '${id}' must not reside inside workspaceRoot.`);
+      const secErr = new Error(`Filter script for '${id}' must not reside inside workspaceRoot.`);
+      secErr.code = "BOT_SECURITY_VIOLATION";
+      throw secErr;
+    }
+  }
+
+  for (const secName of ["cli", "runtime", "trigger", "memory", "output", "budget"]) {
+    const secVal = spec[secName];
+    if (secVal !== undefined && secVal !== null && (typeof secVal !== "object" || Array.isArray(secVal))) {
+      const secErr = new Error(
+        `Invalid non-object '${secName}' configuration for '${id}' in ${sourcePath} (expected mapping object)`,
+      );
+      secErr.code = "BOT_SECURITY_VIOLATION";
+      throw secErr;
+    }
+  }
+  const rawAllowCloud =
+    spec.cli?.allow_cloud !== undefined
+      ? spec.cli.allow_cloud
+      : spec.cli?.allowCloud !== undefined
+        ? spec.cli.allowCloud
+        : spec.allow_cloud !== undefined
+          ? spec.allow_cloud
+          : spec.allowCloud;
+  if (rawAllowCloud !== undefined && typeof rawAllowCloud !== "boolean") {
+    const secErr = new Error(
+      `Invalid non-boolean allow_cloud '${rawAllowCloud}' for '${id}' in ${sourcePath} (expected boolean true/false)`,
+    );
+    secErr.code = "BOT_SECURITY_VIOLATION";
+    throw secErr;
+  }
+  const allowCloud = rawAllowCloud !== undefined ? rawAllowCloud : true;
+  const cliPrimary = String(spec.cli?.primary || spec.cliPrimary || (allowCloud ? "claude" : "ollama"))
+    .trim()
+    .toLowerCase();
+  const hasExplicitFallback = spec.cli?.fallback !== undefined || spec.cliFallback !== undefined;
+  const cliFallback = String(
+    hasExplicitFallback ? (spec.cli?.fallback ?? spec.cliFallback ?? "") : allowCloud ? "codex" : "",
+  )
+    .trim()
+    .toLowerCase();
+  const rawRuntimeAdapter =
+    spec.runtime && typeof spec.runtime === "object"
+      ? String(spec.runtime.adapter || "native").trim().toLowerCase()
+      : "";
+
+  if (!allowCloud) {
+    if (cliPrimary !== "ollama" && cliPrimary !== "auto") {
+      const secErr = new Error(`Local-only bot '${id}' (allow_cloud=false) cannot use cloud CLI '${cliPrimary}' in ${sourcePath}`);
+      secErr.code = "BOT_SECURITY_VIOLATION";
+      throw secErr;
+    }
+    if (cliFallback && cliFallback !== "ollama") {
+      const secErr = new Error(`Local-only bot '${id}' (allow_cloud=false) cannot configure cloud fallback '${cliFallback}' in ${sourcePath}`);
+      secErr.code = "BOT_SECURITY_VIOLATION";
+      throw secErr;
+    }
+    if (rawRuntimeAdapter === "paseo") {
+      const secErr = new Error(`Local-only bot '${id}' (allow_cloud=false) cannot use Paseo adapter in ${sourcePath}`);
+      secErr.code = "BOT_SECURITY_VIOLATION";
+      throw secErr;
     }
   }
 
@@ -346,38 +633,11 @@ function normalizeBotSpec(spec, sourcePath, workspaceRoot = "") {
     runtimeSpec = {
       adapter,
       provider: spec.runtime.provider ? String(spec.runtime.provider).trim() : "",
+      model: spec.runtime.model ? String(spec.runtime.model).trim() : "",
       workspace: spec.runtime.workspace ? String(spec.runtime.workspace).trim() : "",
       host: spec.runtime.host ? String(spec.runtime.host).trim() : "",
       interactive: Boolean(spec.runtime.interactive),
     };
-  }
-
-  const allowCloud =
-    spec.cli?.allow_cloud !== undefined
-      ? Boolean(spec.cli.allow_cloud)
-      : spec.allowCloud !== undefined
-        ? Boolean(spec.allowCloud)
-        : true;
-  const cliPrimary = String(spec.cli?.primary || spec.cliPrimary || (allowCloud ? "claude" : "ollama"))
-    .trim()
-    .toLowerCase();
-  const hasExplicitFallback = spec.cli?.fallback !== undefined || spec.cliFallback !== undefined;
-  const cliFallback = String(
-    hasExplicitFallback ? (spec.cli?.fallback ?? spec.cliFallback ?? "") : allowCloud ? "codex" : "",
-  )
-    .trim()
-    .toLowerCase();
-
-  if (!allowCloud) {
-    if (cliPrimary !== "ollama" && cliPrimary !== "auto") {
-      throw new Error(`Local-only bot '${id}' (allow_cloud=false) cannot use cloud CLI '${cliPrimary}' in ${sourcePath}`);
-    }
-    if (cliFallback && cliFallback !== "ollama") {
-      throw new Error(`Local-only bot '${id}' (allow_cloud=false) cannot configure cloud fallback '${cliFallback}' in ${sourcePath}`);
-    }
-    if (runtimeSpec?.adapter === "paseo") {
-      throw new Error(`Local-only bot '${id}' (allow_cloud=false) cannot use Paseo adapter in ${sourcePath}`);
-    }
   }
 
   const config = {
@@ -448,6 +708,9 @@ export function parseSimpleYaml(text) {
     const trimmed = stripComment(raw).trim();
     if (!trimmed) continue;
     const indent = raw.search(/\S/);
+    if (indent > 0 && raw.slice(0, indent).includes("\t")) {
+      throw new Error(`Invalid YAML tab indentation at line ${i + 1}: ${trimmed}`);
+    }
     const isListItem = trimmed === "-" || trimmed.startsWith("- ");
 
     while (stack.length > 1) {
@@ -456,7 +719,10 @@ export function parseSimpleYaml(text) {
         break;
       }
       if (indent < top.indent || (indent === top.indent && !(isListItem && top.container === null))) {
-        stack.pop();
+        const popped = stack.pop();
+        if (popped && popped.container === null && popped.parent && popped.key) {
+          popped.parent[popped.key] = null;
+        }
       } else {
         break;
       }
@@ -502,7 +768,9 @@ export function parseSimpleYaml(text) {
     }
 
     const colonIdx = findColon(trimmed);
-    if (colonIdx === -1) continue;
+    if (colonIdx === -1) {
+      throw new Error(`Malformed YAML mapping entry at line ${i + 1}: ${trimmed}`);
+    }
     const key = assertSafeYamlKey(trimmed.slice(0, colonIdx).trim(), i + 1);
     const rest = trimmed.slice(colonIdx + 1).trim();
 
@@ -529,29 +797,70 @@ export function parseSimpleYaml(text) {
       stack.push({ indent, container: null, parent: frame.container, key });
     } else if (rest.startsWith("[") && rest.endsWith("]")) {
       try {
-        frame.container[key] = JSON.parse(rest);
-      } catch {
+        const parsedArr = JSON.parse(rest);
+        assertSafeYamlObjectKeys(parsedArr, i + 1);
+        frame.container[key] = parsedArr;
+      } catch (jsonErr) {
+        if (String(jsonErr?.message || "").includes("Forbidden YAML key")) throw jsonErr;
         const inner = rest.slice(1, -1).trim();
         frame.container[key] = inner ? inner.split(",").map((s) => parseScalar(s.trim())) : [];
       }
     } else if (rest.startsWith("{") && rest.endsWith("}")) {
       try {
-        frame.container[key] = JSON.parse(rest);
-      } catch {
-        frame.container[key] = parseScalar(rest);
+        const parsedMap = JSON.parse(rest);
+        assertSafeYamlObjectKeys(parsedMap, i + 1);
+        frame.container[key] = parsedMap;
+      } catch (jsonErr) {
+        if (String(jsonErr?.message || "").includes("Forbidden YAML key")) throw jsonErr;
+        throw new Error(`Unsupported inline YAML mapping at line ${i + 1}: ${rest}`);
       }
     } else {
       frame.container[key] = parseScalar(rest);
     }
   }
+  while (stack.length > 1) {
+    const popped = stack.pop();
+    if (popped && popped.container === null && popped.parent && popped.key) {
+      popped.parent[popped.key] = null;
+    }
+  }
   return root;
 }
 
+function assertSafeYamlObjectKeys(val, lineNo) {
+  if (!val || typeof val !== "object") return;
+  if (Array.isArray(val)) {
+    for (const item of val) assertSafeYamlObjectKeys(item, lineNo);
+    return;
+  }
+  for (const k of Object.getOwnPropertyNames(val)) {
+    if (k === "__proto__" || k === "constructor" || k === "prototype") {
+      throw new Error(`Forbidden YAML key '${k}' at line ${lineNo}`);
+    }
+    assertSafeYamlObjectKeys(val[k], lineNo);
+  }
+}
+
 function assertSafeYamlKey(key, lineNo) {
-  if (!key || key === "__proto__" || key === "constructor" || key === "prototype") {
+  let clean = String(key || "").trim();
+  if (clean.startsWith('"') || clean.startsWith("'")) {
+    if (clean.length < 2 || clean[clean.length - 1] !== clean[0]) {
+      throw new Error(`Malformed quoted YAML key '${key}' at line ${lineNo}`);
+    }
+    if (clean[0] === '"') {
+      try {
+        clean = JSON.parse(clean);
+      } catch {
+        throw new Error(`Malformed double-quoted YAML key '${key}' at line ${lineNo}`);
+      }
+    } else {
+      clean = clean.slice(1, -1).replace(/''/g, "'");
+    }
+  }
+  if (!clean || clean === "__proto__" || clean === "constructor" || clean === "prototype") {
     throw new Error(`Forbidden YAML key '${key}' at line ${lineNo}`);
   }
-  return key;
+  return clean;
 }
 
 function stripComment(line) {
@@ -575,7 +884,7 @@ function findColon(str) {
     const ch = str[i];
     if (ch === "'" && !inDouble) inSingle = !inSingle;
     else if (ch === '"' && !inSingle) inDouble = !inDouble;
-    else if (ch === ":" && !inSingle && !inDouble && (i + 1 === str.length || str[i + 1] === " ")) return i;
+    else if (ch === ":" && !inSingle && !inDouble && (i + 1 === str.length || str[i + 1] === " " || str[i + 1] === "\t")) return i;
   }
   return -1;
 }
@@ -583,6 +892,9 @@ function findColon(str) {
 function parseScalar(raw) {
   if ((raw.startsWith('"') && raw.endsWith('"')) || (raw.startsWith("'") && raw.endsWith("'"))) {
     return raw.slice(1, -1);
+  }
+  if (raw.startsWith("{")) {
+    throw new Error(`Unsupported unquoted YAML flow brace syntax: ${raw}`);
   }
   if (raw === "true") return true;
   if (raw === "false") return false;

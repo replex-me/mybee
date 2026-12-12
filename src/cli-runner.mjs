@@ -220,7 +220,7 @@ export async function runCliTurn({ cfg, cliId, prompt, brokerUrl, runToken, time
     throw new Error(`Refusing Ollama cloud model '${ollamaSpec.model}' for local-only bot (allowCloud=false).`);
   }
   if (mockHandler) {
-    return mockHandler({ cliId, prompt, brokerUrl, runToken });
+    return mockHandler({ cliId, prompt, brokerUrl, runToken, signal });
   }
 
   const detected = (await detectClisAsync(cfg)).find((c) => c.id === cliId);

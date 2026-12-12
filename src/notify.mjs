@@ -80,7 +80,10 @@ async function dispatchNtfy(cfg, { title, message, clickUrl = "", priority = 4, 
       body: payloadBody,
       signal: AbortSignal.timeout(5000),
     });
-    return { sent: resp.ok, status: resp.status };
+    if (!resp.ok) {
+      return { sent: false, status: resp.status, error: `Push notification failed with HTTP ${resp.status}` };
+    }
+    return { sent: true, status: resp.status };
   } catch (err) {
     return { sent: false, error: err.message || String(err) };
   }

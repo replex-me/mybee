@@ -45,9 +45,11 @@
 
 ## 요구 사항
 
-- Node.js `>= 22.13.0` (내장 `node:sqlite` + FTS5 trigram 사용)
+- POSIX 운영체제 (macOS 또는 Linux)
+- Node.js `>= 22.13.0` (내장 `node:sqlite` + FTS5 trigram 사용, npm 런타임 의존성 0개)
+- 시스템 Python 3 (`python3 -I` — 작업폴더 `dirfd` / `O_NOFOLLOW` / `flock` 기반 TOCTOU·심볼릭 링크·원자적 파일 이동/잠금 격리용)
 - 선택 사항:
-  - AI CLI: `claude`, `codex`, `ollama` 중 1개 이상 (`gemini`는 현재 설치 감지만 지원)
+  - AI CLI: `claude`, `codex`, `gemini`, `ollama` 중 1개 이상 (`claude`·`codex`·`gemini`·`ollama` 모두 Native 실행 및 설치 감지 지원)
   - 암호화 Vault: `age` / `age-keygen` (`brew install age`)
 
 ---

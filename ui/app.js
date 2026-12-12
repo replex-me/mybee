@@ -3,6 +3,7 @@ import { el, icon, progressSvg } from "/icons.js";
 import {
   renderBriefingModal,
   renderCmdkModal,
+  renderConfirmModal,
   renderDryRunModal,
   renderLoginScreen,
   renderSettingsModal,
@@ -12,18 +13,24 @@ import {
   appEl,
   clearSessionAuth,
   closeModal,
+  findCountdownTicketForEscape,
   fmtRelTime,
+  getActiveCountdownTickets,
   goHome,
   handleCancelCountdown,
   handleKillAll,
   handleReviveAll,
   isImeEvent,
+  isUserEditingInApp,
   KEYS,
+  navigateTo,
   openCmdkModal,
+  openConfirmModal,
   openModal,
   openSettingsModal,
   openWorkspaceForRun,
   openWorkspaceForTicket,
+  patchTicketInCaches,
   refreshAll,
   runSafe,
   setHooks,
@@ -131,12 +138,14 @@ async function startSse() {
       for (const frame of frames) {
         let eventName = "message";
         let hasData = false;
+        const dataLines = [];
         for (const rawLine of frame.split(/\r?\n/)) {
           if (!rawLine || rawLine.startsWith(":")) continue;
           if (rawLine.startsWith("event:")) {
             eventName = rawLine.slice(6).trim() || "message";
           } else if (rawLine.startsWith("data:")) {
             hasData = true;
+            dataLines.push(rawLine.startsWith("data: ") ? rawLine.slice(6) : rawLine.slice(5));
           }
         }
         if (!hasData && eventName === "message") continue;
@@ -152,6 +161,15 @@ async function startSse() {
             hasConnectedSseOnce = true;
           }
           continue;
+        }
+        if (eventName.startsWith("ticket.") && dataLines.length > 0) {
+          try {
+            const payload = JSON.parse(dataLines.join("\n"));
+            const ticketObj = payload?.ticket?.id ? payload.ticket : payload?.id ? payload : null;
+            if (ticketObj) patchTicketInCaches(ticketObj);
+          } catch {
+            // ignore malformed ticket event payload and fall back to refresh
+          }
         }
         scheduleSseRefresh();
       }
@@ -178,13 +196,15 @@ function tickCountdowns() {
     const ver = node.version || 1;
     activeIds.add(tid);
     const remMs = Math.max(0, node.untilMs - now);
-    const pct = Math.max(0, Math.min(100, (remMs / (node.durationMs || 5000)) * 100));
+    const denom = Math.max(1, node.durationMs || state.overview?.countdownMs || 5000);
+    const pct = Math.max(0, Math.min(100, (remMs / denom) * 100));
     node.textNode.textContent = remMs > 0 ? `${(remMs / 1000).toFixed(1)}초 후 실행` : "실행 반영 중...";
     node.svgHolder.replaceChildren(progressSvg(pct, "grace-svg-track", "grace-svg-fill", 6));
     if (remMs <= 0) {
       const prev = expiredCountdownNotified.get(tid);
-      if (!prev || prev.version !== ver || now - prev.lastAt >= 2000) {
-        expiredCountdownNotified.set(tid, { version: ver, lastAt: now });
+      const prevSameVer = prev && prev.version === ver ? prev : { version: ver, lastAt: 0, tries: 0 };
+      if (prevSameVer.tries < 3 && now - prevSameVer.lastAt >= 2000) {
+        expiredCountdownNotified.set(tid, { version: ver, lastAt: now, tries: prevSameVer.tries + 1 });
         expiredAny = true;
       }
     }
@@ -259,8 +279,29 @@ function renderBootErrorBanner() {
   ]);
 }
 
+function syncGraceBarDom() {
+  if (state.authRequired) return;
+  const shellMain = appEl.querySelector(".shell-main");
+  if (!shellMain) return;
+  const oldBar = shellMain.querySelector("#shellGraceBar");
+  if (oldBar) {
+    state.liveCountdownNodes = state.liveCountdownNodes.filter((n) => !oldBar.contains(n.textNode));
+  }
+  const nextBar = renderGraceBar();
+  if (oldBar && nextBar) {
+    oldBar.replaceWith(nextBar);
+  } else if (oldBar && !nextBar) {
+    oldBar.remove();
+  } else if (!oldBar && nextBar) {
+    const mainEl = shellMain.querySelector(".main-area");
+    if (mainEl) shellMain.insertBefore(nextBar, mainEl);
+    else shellMain.appendChild(nextBar);
+  }
+  if (nextBar) tickCountdowns();
+}
+
 function renderGraceBar() {
-  const countdowns = state.inbox.filter((t) => t.status === "countdown");
+  const countdowns = getActiveCountdownTickets();
   if (countdowns.length === 0) return null;
 
   const first = countdowns[0];
@@ -273,7 +314,7 @@ function renderGraceBar() {
     textNode,
     svgHolder,
     untilMs,
-    durationMs: 5000,
+    durationMs: state.overview?.countdownMs || 5000,
     summary: first.summary,
   });
 
@@ -282,7 +323,15 @@ function renderGraceBar() {
       ? `유예 중 (${countdowns.length}건): ${first.summary || first.title}`
       : `유예 중: ${first.summary || first.title}`;
 
-  return el("div", { className: "global-grace-bar", id: "shellGraceBar" }, [
+  return el(
+    "div",
+    {
+      className: "global-grace-bar",
+      id: "shellGraceBar",
+      "data-ticket-id": first.id,
+      "data-ticket-version": String(first.version || 1),
+    },
+    [
     el("span", { className: "bold", textContent: labelText }),
     textNode,
     svgHolder,
@@ -296,11 +345,21 @@ function renderGraceBar() {
       el("button", {
         type: "button",
         className: "btn btn-danger btn-sm",
+        disabled: state.busyActions.has(`ticket-cancel:${first.id}`),
         textContent: "지금 취소 (Esc)",
-        onClick: () => handleCancelCountdown(first.id),
+        onClick: () => handleCancelCountdown(first.id, first.version),
       }),
     ]),
   ]);
+}
+
+function ticketRiskBadge(ticket) {
+  if (ticket.status === "executing") return "실행중";
+  if (ticket.status === "countdown") return "유예";
+  const sigs = ticket.riskSignals || [];
+  if (sigs.some((s) => s.severity === "high")) return "위험";
+  if (sigs.some((s) => s.severity === "medium")) return "주의";
+  return "";
 }
 
 function renderSidebar() {
@@ -322,9 +381,7 @@ function renderSidebar() {
         title: rail ? label : "",
         onClick: () => {
           if (id === "home") return goHome();
-          state.view = id;
-          state.mobSidebarOpen = false;
-          render();
+          navigateTo(id);
         },
       },
       [
@@ -364,13 +421,15 @@ function renderSidebar() {
               },
               [
                 el("span", { className: "sb-item-left" }, [
-                  el("span", { className: `dot ${t.status === "countdown" ? "dot-warn" : "dot-ok"}` }),
+                  el("span", {
+                    className: `dot ${t.status === "countdown" || t.status === "executing" ? "dot-warn" : (t.riskSignals || []).some((s) => s.severity === "high") ? "dot-danger" : "dot-ok"}`,
+                  }),
                   rail ? null : el("span", { className: "sb-item-title", textContent: t.title || t.summary }),
                 ]),
                 !rail
                   ? el("span", {
                       className: "sb-count tabular",
-                      textContent: t.status === "countdown" ? "유예" : t.riskLevel || "",
+                      textContent: ticketRiskBadge(t),
                     })
                   : null,
               ],
@@ -385,14 +444,16 @@ function renderSidebar() {
               })
             : null,
         ]
-      : recentRuns.map((r) =>
-          el(
+      : recentRuns.map((r) => {
+          const runBotLabel = r.bot_id || r.botId || "";
+          const runTimeIso = r.started_at || r.startedAt || r.created_at || r.createdAt;
+          return el(
             "button",
             {
               type: "button",
               className: `sb-item ${state.view === "workspace" && state.selectedRunId === r.id ? "is-active" : ""}`,
-              "aria-label": `최근 실행: ${r.summary || r.botId}`,
-              title: r.summary || r.botId,
+              "aria-label": `최근 실행: ${r.summary || runBotLabel}`,
+              title: r.summary || runBotLabel,
               onClick: () => {
                 state.mobSidebarOpen = false;
                 openWorkspaceForRun(r.id);
@@ -400,15 +461,23 @@ function renderSidebar() {
             },
             [
               el("span", { className: "sb-item-left" }, [
-                el("span", { className: `dot ${r.status === "failed" ? "dot-danger" : "dot-ok"}` }),
-                rail ? null : el("span", { className: "sb-item-title", textContent: r.summary || r.botId }),
+                el("span", {
+                  className: `dot ${
+                    r.status === "failed" || r.status === "budget_halted"
+                      ? "dot-danger"
+                      : r.status === "deferred"
+                        ? "dot-warn"
+                        : "dot-ok"
+                  }`,
+                }),
+                rail ? null : el("span", { className: "sb-item-title", textContent: r.summary || runBotLabel }),
               ]),
               !rail
-                ? el("span", { className: "sb-count", textContent: fmtRelTime(r.startedAt || r.createdAt) })
+                ? el("span", { className: "sb-count", textContent: fmtRelTime(runTimeIso) })
                 : null,
             ],
-          ),
-        );
+          );
+        });
 
   return el("aside", { className: `sidebar ${rail ? "is-rail" : ""} ${state.mobSidebarOpen ? "is-mob-open" : ""}` }, [
     el("div", { className: "sb-brand-row" }, [
@@ -518,13 +587,22 @@ function renderSidebar() {
         {
           id: "sbKillBtn",
           type: "button",
+          disabled: state.busyActions.has("kill-all"),
           className: `sb-item ${globalKilled ? "is-kill-on" : "is-kill-ready"}`,
           "aria-label": globalKilled ? "전역 비상 정지 해제" : "전역 비상 정지",
           title: globalKilled ? "전역 비상 정지 활성 상태" : "지금 전역 비상 정지",
           onClick: () => {
             state.mobSidebarOpen = false;
             if (globalKilled) openSettingsModal("safety");
-            else handleKillAll();
+            else {
+              openConfirmModal({
+                title: "전역 비상 정지 확인",
+                message: "실행 중인 모든 봇, 런타임 어댑터(Native/Paseo/Hermes), 대기 타이머 및 외부 허브를 즉시 중단할까요?",
+                confirmLabel: "즉시 비상 정지",
+                danger: true,
+                onConfirm: handleKillAll,
+              });
+            }
           },
         },
         [
@@ -618,6 +696,7 @@ function renderActiveModal() {
   if (state.activeModal === "cmdk") return renderCmdkModal();
   if (state.activeModal === "dryrun") return renderDryRunModal();
   if (state.activeModal === "undo-learned") return renderUndoLearnedModal();
+  if (state.activeModal === "confirm") return renderConfirmModal();
   return null;
 }
 
@@ -716,6 +795,7 @@ setHooks({
   startSse,
   stopSse,
   updateSseStatus,
+  syncGraceBar: syncGraceBarDom,
 });
 
 window.addEventListener("compositionstart", () => {
@@ -724,6 +804,15 @@ window.addEventListener("compositionstart", () => {
 
 window.addEventListener("compositionend", () => {
   state.isComposing = false;
+});
+
+window.addEventListener("focusout", () => {
+  setTimeout(() => {
+    if (state.pendingRender && !isUserEditingInApp()) {
+      state.pendingRender = false;
+      render();
+    }
+  }, 0);
 });
 
 window.addEventListener("keydown", (e) => {
@@ -766,13 +855,28 @@ window.addEventListener("keydown", (e) => {
       document.getElementById("mobMenuBtn")?.focus();
       return;
     }
-    const cd =
-      (state.view === "workspace" && state.selectedTicketId
-        ? state.inbox.find((t) => t.id === state.selectedTicketId && t.status === "countdown")
-        : null) || state.inbox.find((t) => t.status === "countdown");
+    const graceBarEl = document.getElementById("shellGraceBar");
+    const shownId = graceBarEl?.getAttribute("data-ticket-id") || "";
+    const shownVerRaw = graceBarEl?.getAttribute("data-ticket-version");
+    const shownVer = shownVerRaw !== null && shownVerRaw !== "" ? Number(shownVerRaw) : null;
+    const activeCountdowns = getActiveCountdownTickets();
+    let cd = null;
+    let cancelExpectedVersion;
+    if (shownId) {
+      cd = activeCountdowns.find((t) => t.id === shownId) || null;
+      if (!cd || (Number.isInteger(shownVer) && Number(cd.version || 1) !== shownVer)) {
+        syncGraceBarDom();
+        cd = null;
+      } else {
+        cancelExpectedVersion = Number.isInteger(shownVer) ? shownVer : cd.version;
+      }
+    } else {
+      cd = findCountdownTicketForEscape();
+      cancelExpectedVersion = cd?.version;
+    }
     if (cd) {
       e.preventDefault();
-      handleCancelCountdown(cd.id);
+      handleCancelCountdown(cd.id, cancelExpectedVersion);
     }
   }
 });

@@ -1,12 +1,14 @@
 import { listBots } from "./bot-loader.mjs";
 import { detectClisAsync } from "./cli-runner.mjs";
 import { localDayKey, localDayStartIso } from "./config.mjs";
+import { isGlobalKillActive } from "./db.mjs";
 
 /**
  * Dashboard overview, bot UI enrichment, filtered-run funnel summary, undo & GMA count helpers.
  */
 
-export async function buildOverview({ db, cfg, broker, adapterRegistry, gma = null, listenPort = null, extHubPort = null }) {
+export async function buildOverview({ db, cfg, broker, adapterRegistry, gma = null, vault = null, listenPort = null, extHubPort = null }) {
+  const effectiveVault = vault || broker?.vault || null;
   const inboxPending = typeof broker.countInboxTickets === "function"
     ? broker.countInboxTickets()
     : broker.listInboxTickets().length;
@@ -19,7 +21,7 @@ export async function buildOverview({ db, cfg, broker, adapterRegistry, gma = nu
     .prepare(`SELECT COALESCE(SUM(cli_runs),0) AS cliRuns, COALESCE(SUM(tool_calls),0) AS toolCalls FROM budget_ledger WHERE day = ?`)
     .get(day);
   const digestCount = db.prepare(`SELECT COUNT(*) AS cnt FROM digest_items WHERE created_at >= ?`).get(todayStart);
-  const filteredNoopCount = db.prepare(`SELECT COUNT(*) AS cnt FROM runs WHERE status = 'filtered_noop' AND started_at >= ?`).get(todayStart);
+  const filteredNoopCount = db.prepare(`SELECT COUNT(*) AS cnt FROM runs WHERE status = 'filtered_noop' AND dry_run = 0 AND started_at >= ?`).get(todayStart);
   const completedCount = db.prepare(`SELECT COUNT(*) AS cnt FROM runs WHERE status = 'completed' AND dry_run = 0 AND started_at >= ?`).get(todayStart);
   const undoAvailable = db.prepare(`SELECT COUNT(*) AS cnt FROM undo_log WHERE reverted_at IS NULL`).get();
   const activeRules = db
@@ -32,14 +34,17 @@ export async function buildOverview({ db, cfg, broker, adapterRegistry, gma = nu
     adapterRegistry ? adapterRegistry.detectAllAsync(cfg) : Promise.resolve(null),
   ]);
 
-  const hasGlobalKill = Boolean(
-    db.prepare(`SELECT COUNT(*) AS cnt FROM bots WHERE killed = 1 AND killed_by = 'global'`).get()?.cnt > 0,
-  );
-  const topActiveRules = gma
+  const hasGlobalKill = isGlobalKillActive(db);
+  const topActiveRulesRaw = gma
     ? gma
         .list({ state: "active", limit: 5, offset: 0 })
         .map((m) => ({ id: m.id, scope: m.scope, kind: m.kind, text: m.text }))
     : [];
+  const topActiveRules = gma
+    ? gma.redactMemoriesForDisplay(topActiveRulesRaw)
+    : effectiveVault
+      ? effectiveVault.redactOutput(topActiveRulesRaw)
+      : topActiveRulesRaw;
   const effectiveExtPort = extHubPort ?? cfg.extHubPort ?? 0;
   const externalBotsActive =
     db.prepare(`SELECT COUNT(*) AS cnt FROM external_bots WHERE enabled = 1 AND revoked_at IS NULL`).get()?.cnt || 0;
@@ -48,6 +53,8 @@ export async function buildOverview({ db, cfg, broker, adapterRegistry, gma = nu
     ok: true,
     quiet: inboxPending === 0,
     globalKilled: hasGlobalKill,
+    countdownMs: cfg.countdownMs,
+    sessionCookieDays: cfg.sessionCookieDays,
     node: { host: cfg.host, port: listenPort ?? cfg.port },
     extHub: {
       enabled: Boolean(effectiveExtPort > 0 || cfg.extHubPort > 0),
@@ -145,24 +152,27 @@ export function buildFilteredSummary(db) {
     .all(todayStart);
   let todayFiltered = 0;
   let todayLlm = 0;
+  let todayChecks = 0;
   for (const r of todayRows) {
+    if (r.dry_run) continue;
+    todayChecks += 1;
     if (r.status === "filtered_noop") todayFiltered += 1;
-    else if (!r.dry_run) todayLlm += 1;
+    else if (r.status !== "budget_halted") todayLlm += 1;
   }
   const byBotRows = db
     .prepare(
       `SELECT bot_id,
               COUNT(*) AS total_checks,
               SUM(CASE WHEN status = 'filtered_noop' THEN 1 ELSE 0 END) AS filtered_noop,
-              SUM(CASE WHEN status != 'filtered_noop' AND dry_run = 0 THEN 1 ELSE 0 END) AS llm_runs,
+              SUM(CASE WHEN status NOT IN ('filtered_noop', 'budget_halted') THEN 1 ELSE 0 END) AS llm_runs,
               MAX(started_at) AS last_run_at
-       FROM runs WHERE started_at >= ? AND source_external_bot_id IS NULL GROUP BY bot_id ORDER BY total_checks DESC`,
+       FROM runs WHERE started_at >= ? AND dry_run = 0 AND source_external_bot_id IS NULL GROUP BY bot_id ORDER BY total_checks DESC`,
     )
     .all(sevenDaysAgo);
 
   return {
     today: {
-      totalChecks: todayRows.length,
+      totalChecks: todayChecks,
       filteredNoop: todayFiltered,
       llmRuns: todayLlm,
     },

@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createRuntimeAdapterRegistry } from "./adapters/registry.mjs";
+import { resolveConfinedPython3Binary } from "./capabilities/files.mjs";
 import { loadConnectorsFromFile } from "./connector-loader.mjs";
 import { isLoopbackHost, LOOPBACK_HOSTS } from "./shared.mjs";
 import { resolveAgeBinary } from "./vault.mjs";
@@ -211,6 +212,15 @@ function collectBaseDoctorChecks({ cfg, db }) {
       detail: badFilters.length === 0 ? `${bots.length} bot filters verified` : `Filter check failed: ${badFilters.join(", ")}`,
     });
   }
+
+  const pyBin = resolveConfinedPython3Binary();
+  checks.push({
+    id: "confined_fs_helper",
+    status: pyBin ? "pass" : "fail",
+    detail: pyBin
+      ? `POSIX dirfd/O_NOFOLLOW/flock helper ready (${pyBin})`
+      : "System Python 3 (-I + fcntl/ctypes) not found; workspace file capabilities will fail closed",
+  });
 
   const ageBin = resolveAgeBinary("age");
   const hasVaultFile = Boolean(cfg.vaultAgeFile && fs.existsSync(cfg.vaultAgeFile));

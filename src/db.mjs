@@ -197,6 +197,7 @@ export function openDatabase(dbPath) {
       to_id TEXT NOT NULL,
       relation TEXT NOT NULL,
       reason TEXT NOT NULL DEFAULT '',
+      display_reason TEXT,
       created_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_gma_links_nodes ON gma_links(to_id, from_id, created_at DESC);
@@ -261,6 +262,35 @@ export function openDatabase(dbPath) {
       updated_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS ui_sessions (
+      token_hash TEXT PRIMARY KEY,
+      user TEXT NOT NULL,
+      expires_at INTEGER NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS ui_revoked_families (
+      family_id TEXT PRIMARY KEY,
+      revoked_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS bot_run_leases (
+      bot_id TEXT PRIMARY KEY,
+      run_id TEXT NOT NULL,
+      owner_pid INTEGER NOT NULL,
+      owner_token TEXT NOT NULL,
+      cancel_requested INTEGER NOT NULL DEFAULT 0,
+      started_at TEXT NOT NULL,
+      heartbeat_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS filter_state_targets (
+      target_path TEXT PRIMARY KEY,
+      last_gen INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL
+    );
+
     CREATE TRIGGER IF NOT EXISTS trg_audit_no_delete
     BEFORE DELETE ON audit_events
     BEGIN
@@ -279,12 +309,25 @@ export function openDatabase(dbPath) {
     ensureColumn(db, "action_tickets", "pending_promote_hours", "INTEGER");
     ensureColumn(db, "action_tickets", "pending_note", "TEXT NOT NULL DEFAULT ''");
     ensureColumn(db, "action_tickets", "recalled_memory_ids_json", "TEXT NOT NULL DEFAULT '[]'");
+    ensureColumn(db, "action_tickets", "raw_display_payload_json", "TEXT");
+    ensureColumn(db, "action_tickets", "edited_display_payload_json", "TEXT");
+    ensureColumn(db, "action_tickets", "display_title", "TEXT");
+    ensureColumn(db, "action_tickets", "display_summary", "TEXT");
+    ensureColumn(db, "action_tickets", "exec_owner_pid", "INTEGER");
+    ensureColumn(db, "undo_log", "revert_owner_pid", "INTEGER");
     ensureColumn(db, "runs", "recalled_memory_ids_json", "TEXT NOT NULL DEFAULT '[]'");
     ensureColumn(db, "runs", "context_summary_json", "TEXT NOT NULL DEFAULT '{}'");
+    ensureColumn(db, "runs", "owner_pid", "INTEGER");
     ensureColumn(db, "gma_memories", "provenance", "TEXT NOT NULL DEFAULT 'human'");
     ensureColumn(db, "gma_memories", "remote_id", "TEXT NOT NULL DEFAULT ''");
     ensureColumn(db, "gma_memories", "sync_status", "TEXT NOT NULL DEFAULT 'local'");
     ensureColumn(db, "gma_memories", "origin_actor", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn(db, "gma_memories", "remote_sync_payload_json", "TEXT");
+    ensureColumn(db, "gma_memories", "sync_lease_until", "TEXT");
+    ensureColumn(db, "gma_memories", "sync_lease_token", "TEXT");
+    ensureColumn(db, "gma_links", "display_reason", "TEXT");
+    ensureColumn(db, "ui_sessions", "family_id", "TEXT");
+    db.exec(`UPDATE ui_sessions SET family_id = token_hash WHERE family_id IS NULL OR family_id = ''`);
     ensureColumn(db, "runs", "source_external_bot_id", "TEXT");
     ensureColumn(db, "action_tickets", "external_bot_id", "TEXT");
     ensureColumn(db, "action_tickets", "external_request_key", "TEXT");
@@ -317,6 +360,33 @@ export function openDatabase(dbPath) {
       ).run(new Date().toISOString());
     }
 
+    const movePolicyMigrated = db
+      .prepare(`SELECT value FROM kv_meta WHERE key = 'policy_files_move_v031_migrated'`)
+      .get();
+    if (!movePolicyMigrated) {
+      const moveRules = db
+        .prepare(`SELECT id, match_condition_json FROM policy_rules WHERE capability = 'files.move'`)
+        .all();
+      const updMoveRule = db.prepare(`UPDATE policy_rules SET match_condition_json = ? WHERE id = ?`);
+      for (const mr of moveRules) {
+        try {
+          const cond = JSON.parse(mr.match_condition_json || "{}");
+          if (cond && typeof cond === "object" && typeof cond.pathPrefix === "string" && !cond.toPrefix) {
+            const migrated = { ...cond, toPrefix: cond.pathPrefix };
+            delete migrated.pathPrefix;
+            updMoveRule.run(JSON.stringify(migrated), mr.id);
+          }
+        } catch {
+          // ignore malformed historical row
+        }
+      }
+      db.prepare(
+        `INSERT INTO kv_meta (key, value, updated_at)
+         VALUES ('policy_files_move_v031_migrated', '1', ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+      ).run(new Date().toISOString());
+    }
+
     db.exec(`
       CREATE UNIQUE INDEX IF NOT EXISTS idx_tickets_ext_req
         ON action_tickets(external_bot_id, external_request_key)
@@ -329,6 +399,22 @@ export function openDatabase(dbPath) {
   });
 
   return db;
+}
+
+/**
+ * Shared fail-closed global kill check covering explicit `kv_meta.global_kill_active` flag
+ * as well as legacy rows marked with `killed = 1 AND killed_by = 'global'`.
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @returns {boolean}
+ */
+export function isGlobalKillActive(db) {
+  try {
+    const kv = db.prepare(`SELECT value FROM kv_meta WHERE key = 'global_kill_active'`).get();
+    if (kv !== undefined && kv !== null) return kv.value === "1";
+  } catch {
+    // kv_meta might not exist yet on partially initialized DB handles
+  }
+  return (db.prepare(`SELECT COUNT(*) AS cnt FROM bots WHERE killed = 1 AND killed_by = 'global'`).get()?.cnt || 0) > 0;
 }
 
 function initGmaFts(db) {

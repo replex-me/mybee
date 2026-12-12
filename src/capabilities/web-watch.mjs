@@ -103,6 +103,8 @@ function isDisallowedIpv4(ip) {
   if (a === 192 && b === 0 && parts[2] === 2) return true;
   if (a === 192 && b === 168) return true; // 192.168.0.0/16
   if (a === 198 && (b === 18 || b === 19)) return true; // benchmark
+  if (a === 198 && b === 51 && parts[2] === 100) return true; // TEST-NET-2
+  if (a === 203 && b === 0 && parts[2] === 113) return true; // TEST-NET-3
   if (a >= 224) return true; // multicast/reserved
   return false;
 }
@@ -123,8 +125,8 @@ function isDisallowedIpv6(ip) {
     const v4mapped = `${(h[6] >> 8) & 0xff}.${h[6] & 0xff}.${(h[7] >> 8) & 0xff}.${h[7] & 0xff}`;
     return isDisallowedIpv4(v4mapped);
   }
-  // fe80::/10 link-local
-  if ((h[0] & 0xffc0) === 0xfe80) return true;
+  // fe80::/10 link-local and fec0::/10 deprecated site-local
+  if ((h[0] & 0xffc0) === 0xfe80 || (h[0] & 0xffc0) === 0xfec0) return true;
   // fc00::/7 unique local address
   if ((h[0] & 0xfe00) === 0xfc00) return true;
   // ff00::/8 multicast

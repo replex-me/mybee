@@ -3,8 +3,11 @@ import { channelMark, el, icon, progressSvg } from "/icons.js";
 import {
   api,
   closeModal,
+  DEFAULT_EXT_CAPABILITIES,
+  EXT_HUB_TOOL_NAMES,
   fmtIsoShort,
   fmtRelTime,
+  goHome,
   handleKillAll,
   handleLogout,
   handleReviveAll,
@@ -14,6 +17,8 @@ import {
   LEASE_OPTIONS,
   loadSettingsExtras,
   makeDirectAuthHeader,
+  navigateTo,
+  openConfirmModal,
   openModal,
   openSettingsModal,
   openWorkspaceForRun,
@@ -25,6 +30,7 @@ import {
   startSseHook,
   state,
   triggerRender,
+  withBusy,
 } from "/state.js";
 
 export function renderBriefingModal() {
@@ -102,12 +108,16 @@ export function renderBriefingModal() {
                   : el("button", {
                       type: "button",
                       className: "btn btn-sm",
-                      textContent: "되돌리기",
-                      onClick: () => runSafe(async () => {
-                        await api(`/api/undo/${encodeURIComponent(a.id)}`, { method: "POST", body: {} });
-                        showToast("L1 작업을 되돌렸습니다.");
-                        await refreshAll(true);
-                      }),
+                      disabled: state.busyActions.has(`undo:${a.id}`),
+                      textContent: state.busyActions.has(`undo:${a.id}`) ? "복원 중..." : "되돌리기",
+                      onClick: () =>
+                        withBusy(`undo:${a.id}`, () =>
+                          runSafe(async () => {
+                            await api(`/api/undo/${encodeURIComponent(a.id)}`, { method: "POST", body: {} });
+                            showToast("L1 작업을 되돌렸습니다.");
+                            await refreshAll(true);
+                          }),
+                        ),
                     }),
               ]),
             )
@@ -124,6 +134,8 @@ export function renderSettingsModal() {
       {
         id: `settingsTab-${id}`,
         type: "button",
+        role: "tab",
+        "aria-selected": String(state.settingsTab === id),
         className: `sb-item ${state.settingsTab === id ? "is-active" : ""}`,
         onClick: () => {
           state.settingsTab = id;
@@ -143,7 +155,7 @@ export function renderSettingsModal() {
     ariaLabel: "연결 및 안전 설정",
     sizeClass: "modal-2col",
     children: [
-      el("nav", { className: "modal-nav", "aria-label": "설정 메뉴" }, [
+      el("nav", { className: "modal-nav", role: "tablist", "aria-label": "설정 메뉴" }, [
         el("div", { className: "modal-nav-title", textContent: "연결 · 안전" }),
         navTab("connections", "내 PC · AI 연결", "terminal"),
         navTab("hub", "외부 봇 허브", "spark"),
@@ -198,17 +210,34 @@ function renderSettingsConnectionsTab() {
   const adapters = state.overview?.adapters?.adapters || [];
   const drivers = state.overview?.adapters?.drivers || {};
   const nodeAddr = state.overview?.node ? `${state.overview.node.host}:${state.overview.node.port}` : "127.0.0.1";
+  const docChecks = state.doctor?.checks || [];
+  const docBusy = state.busyActions.has("doctor-refresh");
+  const docPass = docChecks.filter((c) => c.status === "pass").length;
+  const docWarn = docChecks.filter((c) => c.status === "warn").length;
+  const docFail = docChecks.filter((c) => c.status === "fail").length;
 
   return [
     el("div", { className: "between step-trace-row" }, [
       el("div", { className: "col-tight" }, [
         el("span", { className: "bold", textContent: `내 호스트 노드 (${nodeAddr})` }),
-        el("span", { className: "muted", textContent: "로컬 루프백 바인딩 + BlindVault 비밀 격리 활성" }),
+        el("span", {
+          className: "muted",
+          textContent: docChecks.length
+            ? `로컬 루프백 + BlindVault · Doctor 점검: 통과 ${docPass} / 경고 ${docWarn} / 실패 ${docFail}`
+            : "로컬 루프백 바인딩 + BlindVault 비밀 격리 활성",
+        }),
       ]),
-      el("button", { type: "button", className: "btn btn-sm", onClick: () => loadSettingsExtras(true) }, [
-        icon("refresh", 13),
-        el("span", { textContent: "실시간 Doctor 진단" }),
-      ]),
+      el(
+        "button",
+        {
+          id: "connDoctorRefreshBtn",
+          type: "button",
+          className: "btn btn-sm",
+          disabled: docBusy,
+          onClick: () => withBusy("doctor-refresh", () => loadSettingsExtras(true)),
+        },
+        [icon("refresh", 13), el("span", { textContent: docBusy ? "진단 중..." : "실시간 Doctor 진단" })],
+      ),
     ]),
     ...renderStatusCard("로컬 AI CLI 엔진 (구독형 OAuth / 로컬)", clis, (c) => ({
       title: `${c.id} ${c.version || ""}`.trim(),
@@ -248,15 +277,19 @@ function renderConnectorsStatusSection() {
             id: "approveConnectorsBtn",
             type: "button",
             className: "btn btn-sm btn-primary",
-            textContent: "변경된 커넥터 승인",
-            onClick: () => runSafe(async () => {
-              await api("/api/connectors/approve", {
-                method: "POST",
-                body: { expectedSha256: conn.fileSha256 },
-              });
-              showToast("선언형 커넥터 변경을 승인했습니다.");
-              await refreshAll(true);
-            }),
+            disabled: state.busyActions.has("connectors-approve"),
+            textContent: state.busyActions.has("connectors-approve") ? "승인 중..." : "변경된 커넥터 승인",
+            onClick: () =>
+              withBusy("connectors-approve", () =>
+                runSafe(async () => {
+                  await api("/api/connectors/approve", {
+                    method: "POST",
+                    body: { expectedSha256: conn.fileSha256 },
+                  });
+                  showToast("선언형 커넥터 변경을 승인했습니다.");
+                  await refreshAll(true);
+                }),
+              ),
           })
         : null,
     ]),
@@ -287,10 +320,25 @@ function renderConnectorsStatusSection() {
   ]);
 }
 
+function toggleCheckboxItem(arr, item) {
+  const cur = Array.isArray(arr) ? [...arr] : [];
+  const idx = cur.indexOf(item);
+  if (idx === -1) cur.push(item);
+  else cur.splice(idx, 1);
+  return cur;
+}
+
 function renderSettingsExternalHubTab() {
   const data = state.externalBotsData || { bots: [], extHub: {}, permittedCapabilities: [] };
   const extHub = data.extHub || {};
   const bots = data.bots || [];
+  const permittedCaps = data.permittedCapabilities?.length ? data.permittedCapabilities : DEFAULT_EXT_CAPABILITIES;
+  const draftCaps = Array.isArray(state.newExtBotDraft.allowedCapabilities)
+    ? state.newExtBotDraft.allowedCapabilities
+    : [...permittedCaps];
+  const draftTools = Array.isArray(state.newExtBotDraft.allowedTools)
+    ? state.newExtBotDraft.allowedTools
+    : [...EXT_HUB_TOOL_NAMES];
   const minted = state.lastMintedExtToken;
   const endpointUrl = extHub.publicUrl
     ? `${extHub.publicUrl}/ext/mcp`
@@ -396,28 +444,41 @@ function renderSettingsExternalHubTab() {
           .split(",")
           .map((s) => s.trim())
           .filter(Boolean);
-        runSafe(async () => {
-          const res = await api("/api/external-bots", {
-            method: "POST",
-            body: {
-              id: cleanId,
-              name: cleanName,
-              label: String(d.label || "").trim(),
-              allowedScopes: scopes,
-              includeGlobal: Boolean(d.includeGlobal),
-              dailyProposalCap: Number(d.dailyProposalCap || 10),
-            },
-          });
-          state.lastMintedExtToken = {
-            id: res.bot.id,
-            name: res.bot.name,
-            label: res.bot.label,
-            rawToken: res.rawToken,
-          };
-          state.newExtBotDraft = { id: "", name: "", label: "Claude Duet", allowedScopes: "", includeGlobal: false, dailyProposalCap: 10 };
-          showToast(`외부 봇 '${res.bot.name}' 토큰을 발급했습니다.`);
-          await refreshAll(true);
-        });
+        withBusy("ext-bot-create", () =>
+          runSafe(async () => {
+            const res = await api("/api/external-bots", {
+              method: "POST",
+              body: {
+                id: cleanId,
+                name: cleanName,
+                label: String(d.label || "").trim(),
+                allowedScopes: scopes,
+                includeGlobal: Boolean(d.includeGlobal),
+                allowedCapabilities: draftCaps,
+                allowedTools: draftTools,
+                dailyProposalCap: Number(d.dailyProposalCap || 10),
+              },
+            });
+            state.lastMintedExtToken = {
+              id: res.bot.id,
+              name: res.bot.name,
+              label: res.bot.label,
+              rawToken: res.rawToken,
+            };
+            state.newExtBotDraft = {
+              id: "",
+              name: "",
+              label: "",
+              allowedScopes: "",
+              includeGlobal: false,
+              dailyProposalCap: 10,
+              allowedCapabilities: null,
+              allowedTools: null,
+            };
+            showToast(`외부 봇 '${res.bot.name}' 토큰을 발급했습니다.`);
+            await refreshAll(true);
+          }),
+        );
       },
     }, [
       el("div", { className: "section-label", textContent: "+ 새 외부 봇 연결 등록" }),
@@ -455,6 +516,17 @@ function renderSettingsExternalHubTab() {
       ]),
       el("div", { className: "conflict-grid" }, [
         el("input", {
+          id: "extBotLabelInput",
+          type: "text",
+          className: "input",
+          "aria-label": "외부 봇 배지 라벨",
+          placeholder: "표시 배지 (선택, 예: Claude Duet)",
+          value: state.newExtBotDraft.label || "",
+          onInput: (e) => {
+            state.newExtBotDraft.label = e.target.value;
+          },
+        }),
+        el("input", {
           id: "extBotScopesInput",
           type: "text",
           className: "input",
@@ -468,6 +540,8 @@ function renderSettingsExternalHubTab() {
             state.newExtBotDraft.allowedScopes = e.target.value;
           },
         }),
+      ]),
+      el("div", { className: "conflict-grid" }, [
         el("input", {
           id: "extBotCapInput",
           type: "number",
@@ -481,8 +555,6 @@ function renderSettingsExternalHubTab() {
             state.newExtBotDraft.dailyProposalCap = Number(e.target.value || 10);
           },
         }),
-      ]),
-      el("div", { className: "between" }, [
         el("label", { className: "checkbox-inline" }, [
           el("input", {
             type: "checkbox",
@@ -493,7 +565,56 @@ function renderSettingsExternalHubTab() {
           }),
           el("span", { textContent: "전역(global) GMA 규칙 공유 허용" }),
         ]),
-        el("button", { id: "createExtBotBtn", type: "submit", className: "btn btn-sm btn-primary", textContent: "토큰 발급" }),
+      ]),
+      el("div", { className: "col-tight" }, [
+        el("span", { className: "section-label", textContent: "제안 허용 기능 (L2 결재함 등록)" }),
+        el(
+          "div",
+          { className: "checkbox-grid" },
+          permittedCaps.map((capName) =>
+            el("label", { className: "checkbox-inline" }, [
+              el("input", {
+                type: "checkbox",
+                checked: draftCaps.includes(capName),
+                onChange: () => {
+                  state.newExtBotDraft.allowedCapabilities = toggleCheckboxItem(draftCaps, capName);
+                  triggerRender();
+                },
+              }),
+              el("span", { textContent: capName }),
+            ]),
+          ),
+        ),
+      ]),
+      el("div", { className: "col-tight" }, [
+        el("span", { className: "section-label", textContent: "허용 허브 도구 (/ext/mcp)" }),
+        el(
+          "div",
+          { className: "checkbox-grid" },
+          EXT_HUB_TOOL_NAMES.map((toolName) =>
+            el("label", { className: "checkbox-inline" }, [
+              el("input", {
+                type: "checkbox",
+                checked: draftTools.includes(toolName),
+                onChange: () => {
+                  state.newExtBotDraft.allowedTools = toggleCheckboxItem(draftTools, toolName);
+                  triggerRender();
+                },
+              }),
+              el("span", { textContent: toolName }),
+            ]),
+          ),
+        ),
+      ]),
+      el("div", { className: "between" }, [
+        el("span", { className: "muted", textContent: `기능 ${draftCaps.length}개 · 도구 ${draftTools.length}개 선택됨` }),
+        el("button", {
+          id: "createExtBotBtn",
+          type: "submit",
+          className: "btn btn-sm btn-primary",
+          disabled: state.busyActions.has("ext-bot-create"),
+          textContent: state.busyActions.has("ext-bot-create") ? "발급 중..." : "토큰 발급",
+        }),
       ]),
     ]),
 
@@ -502,8 +623,11 @@ function renderSettingsExternalHubTab() {
       "div",
       { className: "lib-card" },
       bots.length > 0
-        ? bots.map((b) =>
-            el("div", { className: "lib-row" }, [
+        ? bots.map((b) => {
+            const isEditing = state.editingExtBotId === b.id && state.editingExtBotDraft;
+            const extBusy = state.busyActions.has(`ext:${b.id}`);
+            const editDraft = isEditing ? state.editingExtBotDraft : null;
+            return el("div", { className: "lib-row" }, [
               el("div", { className: "between" }, [
                 el("div", { className: "col-tight flex-1" }, [
                   el("div", { className: "row" }, [
@@ -516,50 +640,239 @@ function renderSettingsExternalHubTab() {
                   ]),
                   el("span", {
                     className: "muted",
-                    textContent: `ID: ${b.id} · 토큰: ${b.tokenPrefix} · 오늘 제안 ${b.todayProposals}/${b.dailyProposalCap} · 범위: ${(b.allowedScopes || []).join(", ")}`,
+                    textContent: `ID: ${b.id} · 토큰: ${b.tokenPrefix} · 오늘 제안 ${b.todayProposals}/${b.dailyProposalCap} · 범위: ${(b.allowedScopes || []).join(", ")} · 기능: ${(b.allowedCapabilities || []).join(", ") || "없음"}`,
                   }),
                 ]),
                 !b.revokedAt
                   ? el("div", { className: "row" }, [
                       el("button", {
+                        id: `extEditBtn-${b.id}`,
                         type: "button",
                         className: "btn btn-sm",
-                        textContent: b.enabled ? "중지" : "재개",
-                        onClick: () => runSafe(async () => {
-                          await api(`/api/external-bots/${encodeURIComponent(b.id)}`, {
-                            method: "PATCH",
-                            body: { enabled: !b.enabled },
-                          });
-                          showToast(b.enabled ? "외부 봇을 일시 중지했습니다." : "외부 봇을 재개했습니다.");
-                          await refreshAll(true);
-                        }),
+                        disabled: extBusy,
+                        textContent: isEditing ? "편집 닫기" : "권한 편집",
+                        onClick: () => {
+                          if (isEditing) {
+                            state.editingExtBotId = null;
+                            state.editingExtBotDraft = null;
+                          } else {
+                            state.editingExtBotId = b.id;
+                            state.editingExtBotDraft = {
+                              name: b.name,
+                              label: b.label || "",
+                              allowedScopes: (b.allowedScopes || []).join(", "),
+                              includeGlobal: Boolean(b.includeGlobal),
+                              dailyProposalCap: b.dailyProposalCap || 10,
+                              allowedCapabilities: [...(b.allowedCapabilities || [])],
+                              allowedTools: [...(b.allowedTools || [])],
+                            };
+                          }
+                          triggerRender();
+                        },
                       }),
                       el("button", {
                         type: "button",
                         className: "btn btn-sm",
+                        disabled: extBusy,
+                        textContent: b.enabled ? "중지" : "재개",
+                        onClick: () =>
+                          withBusy(`ext:${b.id}`, () =>
+                            runSafe(async () => {
+                              await api(`/api/external-bots/${encodeURIComponent(b.id)}`, {
+                                method: "PATCH",
+                                body: { enabled: !b.enabled },
+                              });
+                              showToast(b.enabled ? "외부 봇을 일시 중지했습니다." : "외부 봇을 재개했습니다.");
+                              await refreshAll(true);
+                            }),
+                          ),
+                      }),
+                      el("button", {
+                        type: "button",
+                        className: "btn btn-sm",
+                        disabled: extBusy,
                         textContent: "재발급",
-                        onClick: () => runSafe(async () => {
-                          const res = await api(`/api/external-bots/${encodeURIComponent(b.id)}/rotate`, { method: "POST", body: {} });
-                          state.lastMintedExtToken = { id: res.bot.id, name: res.bot.name, label: res.bot.label, rawToken: res.rawToken };
-                          showToast("새 토큰을 발급했습니다.");
-                          await refreshAll(true);
-                        }),
+                        onClick: () =>
+                          openConfirmModal({
+                            title: `토큰 재발급 (${b.name})`,
+                            message: "기존 Bearer 토큰이 즉시 무효화되고 새 토큰이 1회 표시됩니다. 계속할까요?",
+                            confirmLabel: "토큰 재발급",
+                            danger: true,
+                            onConfirm: () =>
+                              withBusy(`ext:${b.id}`, () =>
+                                runSafe(async () => {
+                                  const res = await api(`/api/external-bots/${encodeURIComponent(b.id)}/rotate`, { method: "POST", body: {} });
+                                  state.lastMintedExtToken = { id: res.bot.id, name: res.bot.name, label: res.bot.label, rawToken: res.rawToken };
+                                  showToast("새 토큰을 발급했습니다.");
+                                  await refreshAll(true);
+                                }),
+                              ),
+                          }),
                       }),
                       el("button", {
                         type: "button",
                         className: "btn btn-sm btn-danger",
+                        disabled: extBusy,
                         textContent: "폐기",
-                        onClick: () => runSafe(async () => {
-                          await api(`/api/external-bots/${encodeURIComponent(b.id)}/revoke`, { method: "POST", body: {} });
-                          showToast("외부 봇 토큰을 즉시 폐기했습니다.");
-                          await refreshAll(true);
-                        }),
+                        onClick: () =>
+                          openConfirmModal({
+                            title: `외부 봇 영구 폐기 (${b.name})`,
+                            message: `외부 봇 '${b.id}' 토큰과 프록시를 영구 폐기할까요? 폐기 후 되돌릴 수 없습니다.`,
+                            confirmLabel: "영구 폐기",
+                            danger: true,
+                            onConfirm: () =>
+                              withBusy(`ext:${b.id}`, () =>
+                                runSafe(async () => {
+                                  await api(`/api/external-bots/${encodeURIComponent(b.id)}/revoke`, { method: "POST", body: {} });
+                                  showToast("외부 봇 토큰을 즉시 폐기했습니다.");
+                                  await refreshAll(true);
+                                }),
+                              ),
+                          }),
                       }),
                     ])
                   : null,
               ]),
-            ]),
-          )
+              isEditing && editDraft
+                ? el(
+                    "form",
+                    {
+                      id: `editExtBotForm-${b.id}`,
+                      className: "inline-edit-box",
+                      onSubmit: (ev) => {
+                        ev.preventDefault();
+                        const scopes = String(editDraft.allowedScopes || "")
+                          .split(",")
+                          .map((s) => s.trim())
+                          .filter(Boolean);
+                        withBusy(`ext:${b.id}`, () =>
+                          runSafe(async () => {
+                            await api(`/api/external-bots/${encodeURIComponent(b.id)}`, {
+                              method: "PATCH",
+                              body: {
+                                name: String(editDraft.name || "").trim(),
+                                label: String(editDraft.label || "").trim(),
+                                allowedScopes: scopes,
+                                includeGlobal: Boolean(editDraft.includeGlobal),
+                                dailyProposalCap: Number(editDraft.dailyProposalCap || 10),
+                                allowedCapabilities: editDraft.allowedCapabilities,
+                                allowedTools: editDraft.allowedTools,
+                              },
+                            });
+                            state.editingExtBotId = null;
+                            state.editingExtBotDraft = null;
+                            showToast(`외부 봇 '${b.id}' 권한을 저장했습니다.`);
+                            await refreshAll(true);
+                          }),
+                        );
+                      },
+                    },
+                    [
+                      el("div", { className: "conflict-grid" }, [
+                        el("input", {
+                          type: "text",
+                          className: "input",
+                          "aria-label": `${b.id} 이름`,
+                          value: editDraft.name,
+                          onInput: (ev) => {
+                            editDraft.name = ev.target.value;
+                          },
+                        }),
+                        el("input", {
+                          type: "text",
+                          className: "input",
+                          "aria-label": `${b.id} 배지`,
+                          placeholder: "표시 배지",
+                          value: editDraft.label,
+                          onInput: (ev) => {
+                            editDraft.label = ev.target.value;
+                          },
+                        }),
+                      ]),
+                      el("div", { className: "conflict-grid" }, [
+                        el("input", {
+                          type: "text",
+                          className: "input",
+                          "aria-label": `${b.id} 허용 범위`,
+                          value: editDraft.allowedScopes,
+                          onInput: (ev) => {
+                            editDraft.allowedScopes = ev.target.value;
+                          },
+                        }),
+                        el("input", {
+                          type: "number",
+                          min: 1,
+                          max: 100,
+                          className: "input",
+                          "aria-label": `${b.id} 일일 제안 한도`,
+                          value: String(editDraft.dailyProposalCap),
+                          onInput: (ev) => {
+                            editDraft.dailyProposalCap = Number(ev.target.value || 10);
+                          },
+                        }),
+                      ]),
+                      el("label", { className: "checkbox-inline" }, [
+                        el("input", {
+                          type: "checkbox",
+                          checked: Boolean(editDraft.includeGlobal),
+                          onChange: (ev) => {
+                            editDraft.includeGlobal = ev.target.checked;
+                          },
+                        }),
+                        el("span", { textContent: "전역(global) GMA 규칙 공유 허용" }),
+                      ]),
+                      el(
+                        "div",
+                        { className: "checkbox-grid" },
+                        permittedCaps.map((capName) =>
+                          el("label", { className: "checkbox-inline" }, [
+                            el("input", {
+                              type: "checkbox",
+                              checked: editDraft.allowedCapabilities.includes(capName),
+                              onChange: () => {
+                                editDraft.allowedCapabilities = toggleCheckboxItem(editDraft.allowedCapabilities, capName);
+                                triggerRender();
+                              },
+                            }),
+                            el("span", { textContent: capName }),
+                          ]),
+                        ),
+                      ),
+                      el(
+                        "div",
+                        { className: "checkbox-grid" },
+                        EXT_HUB_TOOL_NAMES.map((toolName) =>
+                          el("label", { className: "checkbox-inline" }, [
+                            el("input", {
+                              type: "checkbox",
+                              checked: editDraft.allowedTools.includes(toolName),
+                              onChange: () => {
+                                editDraft.allowedTools = toggleCheckboxItem(editDraft.allowedTools, toolName);
+                                triggerRender();
+                              },
+                            }),
+                            el("span", { textContent: toolName }),
+                          ]),
+                        ),
+                      ),
+                      el("div", { className: "row" }, [
+                        el("button", { type: "submit", className: "btn btn-sm btn-primary", disabled: extBusy, textContent: "변경 저장" }),
+                        el("button", {
+                          type: "button",
+                          className: "btn btn-sm",
+                          textContent: "취소",
+                          onClick: () => {
+                            state.editingExtBotId = null;
+                            state.editingExtBotDraft = null;
+                            triggerRender();
+                          },
+                        }),
+                      ]),
+                    ],
+                  )
+                : null,
+            ]);
+          })
         : [el("div", { className: "lib-row muted", textContent: "아직 등록된 외부 봇이 없습니다." })],
     ),
   ];
@@ -589,11 +902,15 @@ function renderSettingsMessengersTab() {
             ? el("button", {
                 type: "button",
                 className: "btn btn-sm",
-                textContent: "테스트 알림 보내기",
-                onClick: () => runSafe(async () => {
-                  await api("/api/notify/test", { method: "POST", body: {} });
-                  showToast("테스트 푸시 알림을 발송했습니다.");
-                }),
+                disabled: state.busyActions.has("notify-test"),
+                textContent: state.busyActions.has("notify-test") ? "발송 중..." : "테스트 알림 보내기",
+                onClick: () =>
+                  withBusy("notify-test", () =>
+                    runSafe(async () => {
+                      await api("/api/notify/test", { method: "POST", body: {} });
+                      showToast("테스트 푸시 알림을 발송했습니다.");
+                    }),
+                  ),
               })
             : null,
         ]),
@@ -663,13 +980,23 @@ function renderSettingsSafetyTab() {
         el("button", {
           type: "button",
           className: "btn btn-danger btn-sm",
-          disabled: rules.length === 0,
+          disabled: rules.length === 0 || state.busyActions.has("policy:revoke-all"),
           textContent: "승격 권한 전체 즉시 회수",
-          onClick: () => runSafe(async () => {
-            const res = await api("/api/policy/revoke-all", { method: "POST", body: {} });
-            showToast(`승격 규칙 ${res.revokedCount || 0}건을 즉시 회수했습니다.`);
-            await refreshAll(true);
-          }),
+          onClick: () =>
+            openConfirmModal({
+              title: "승격 권한 전체 회수",
+              message: `활성화된 L1 신뢰 승격 규칙 ${rules.length}건을 모두 회수할까요?`,
+              confirmLabel: "전체 회수",
+              danger: true,
+              onConfirm: () =>
+                withBusy("policy:revoke-all", () =>
+                  runSafe(async () => {
+                    const res = await api("/api/policy/revoke-all", { method: "POST", body: {} });
+                    showToast(`승격 규칙 ${res.revokedCount || 0}건을 즉시 회수했습니다.`);
+                    await refreshAll(true);
+                  }),
+                ),
+            }),
         }),
       ]),
       progressSvg(Math.min(100, rules.length * 20), "lease-track", "lease-fill", 8, "lease-gauge-svg"),
@@ -679,12 +1006,16 @@ function renderSettingsSafetyTab() {
           el("button", {
             type: "button",
             className: "btn btn-sm",
+            disabled: state.busyActions.has(`policy:${r.id}`),
             textContent: "회수",
-            onClick: () => runSafe(async () => {
-              await api(`/api/policy/rules/${encodeURIComponent(r.id)}`, { method: "DELETE" });
-              showToast("규칙 회수 완료");
-              await refreshAll(true);
-            }),
+            onClick: () =>
+              withBusy(`policy:${r.id}`, () =>
+                runSafe(async () => {
+                  await api(`/api/policy/rules/${encodeURIComponent(r.id)}`, { method: "DELETE" });
+                  showToast("규칙 회수 완료");
+                  await refreshAll(true);
+                }),
+              ),
           }),
         ]),
       ),
@@ -718,7 +1049,20 @@ function renderSettingsSafetyTab() {
                 triggerRender();
               },
             })
-        : el("button", { type: "button", className: "btn btn-sm btn-danger", textContent: "지금 비상 정지", onClick: handleKillAll }),
+        : el("button", {
+            type: "button",
+            className: "btn btn-sm btn-danger",
+            disabled: state.busyActions.has("kill-all"),
+            textContent: "지금 비상 정지",
+            onClick: () =>
+              openConfirmModal({
+                title: "전역 비상 정지 확인",
+                message: "모든 봇, 런타임 어댑터 및 대기 중인 카운트다운을 즉시 중단할까요?",
+                confirmLabel: "비상 정지",
+                danger: true,
+                onConfirm: handleKillAll,
+              }),
+          }),
     ]),
 
     el("div", { className: "between step-trace-row" }, [
@@ -763,12 +1107,23 @@ function renderSettingsSafetyTab() {
 
 export function renderCmdkModal() {
   const allActions = () => [
-    { label: "홈 · 결재 대기 목록", run: () => { state.view = "home"; closeModal(); } },
-    { label: "루틴 · 봇 실행 관리", run: () => { state.view = "routines"; closeModal(); } },
-    { label: "기억 · GMA 판단 기준", run: () => { state.view = "memory"; closeModal(); } },
+    { label: "홈 · 결재 대기 목록", run: () => { goHome(); closeModal(); } },
+    { label: "루틴 · 봇 실행 관리", run: () => { navigateTo("routines"); closeModal(); } },
+    { label: "기억 · GMA 판단 기준", run: () => { navigateTo("memory"); closeModal(); } },
     { label: "정시 브리핑 · ₩0 필터 보기", run: () => { openModal("briefing"); } },
     { label: "연결 · 안전 설정", run: () => openSettingsModal("connections") },
-    { label: "즉시 비상 정지 (Kill All)", run: () => { closeModal(); handleKillAll(); } },
+    {
+      label: "즉시 비상 정지 (Kill All)",
+      run: () =>
+        openConfirmModal({
+          title: "전역 비상 정지 확인",
+          message: "실행 중인 모든 봇, 런타임 어댑터 및 대기 타이머를 즉시 중단할까요?",
+          confirmLabel: "즉시 비상 정지",
+          danger: true,
+          restoreParent: false,
+          onConfirm: handleKillAll,
+        }),
+    },
     ...state.inbox.map((t) => ({ label: `[결재] ${t.title || t.summary} (${t.botId})`, run: () => { closeModal(); openWorkspaceForTicket(t); } })),
     ...(state.botsData.bots || []).map((b) => ({ label: `[봇] ${b.name} (${b.id}) — 실행`, run: () => { closeModal(); handleSubmitCommand({ instruction: `${b.name} 정기 점검 실행`, botId: b.id, dryRun: false }); } })),
   ];
@@ -779,21 +1134,29 @@ export function renderCmdkModal() {
     return q ? base.filter((a) => a.label.toLowerCase().includes(q)) : base;
   };
 
-  const listEl = el("div", { className: "cmdk-list", role: "listbox", "aria-label": "빠른 이동 결과" });
+  const listEl = el("div", { id: "cmdkList", className: "cmdk-list", role: "listbox", "aria-label": "빠른 이동 결과" });
 
+  let initialActiveOptId = "";
   const renderRows = () => {
     const filtered = getFiltered();
     const visible = filtered.slice(0, 14);
+    const searchInp = document.getElementById("cmdkSearchInput");
     if (visible.length === 0) {
       state.cmdkActiveIdx = 0;
+      initialActiveOptId = "";
+      if (searchInp) searchInp.removeAttribute("aria-activedescendant");
       listEl.replaceChildren(el("div", { className: "muted", textContent: "일치하는 항목이 없습니다." }));
       return;
     }
     state.cmdkActiveIdx = Math.max(0, Math.min(state.cmdkActiveIdx, visible.length - 1));
+    const activeOptId = `cmdkOpt-${state.cmdkActiveIdx}`;
+    initialActiveOptId = activeOptId;
+    if (searchInp) searchInp.setAttribute("aria-activedescendant", activeOptId);
     const nodes = visible.map((item, idx) =>
       el(
         "button",
         {
+          id: `cmdkOpt-${idx}`,
           type: "button",
           role: "option",
           "aria-selected": String(idx === state.cmdkActiveIdx),
@@ -826,6 +1189,11 @@ export function renderCmdkModal() {
         el("input", {
           id: "cmdkSearchInput",
           type: "search",
+          role: "combobox",
+          "aria-expanded": "true",
+          "aria-autocomplete": "list",
+          "aria-controls": "cmdkList",
+          "aria-activedescendant": initialActiveOptId || null,
           className: "ws-composer-input",
           "aria-label": "빠른 이동 검색",
           placeholder: "화면, 결재 티켓, 봇, 비상 정지 검색...",
@@ -873,15 +1241,17 @@ export function renderDryRunModal() {
           el("button", { type: "button", className: "btn btn-sm", textContent: "닫기", onClick: closeModal }),
         ]),
         el("div", { className: "safe-attach" }, [icon("shield", 15), el("span", { textContent: res?.run?.summary || "외부 부작용 없이 예상 동작만 기록되었습니다." })]),
-        ...actions.map((a, i) =>
-          el("div", { className: "step-trace-row" }, [
-            el("div", { className: "between" }, [
-              el("span", { className: "bold", textContent: `#${i + 1} ${a.capability}` }),
-              el("span", { className: `tag ${a.level === "L2" ? "tag-warn" : ""}`, textContent: a.level }),
-            ]),
-            el("pre", { className: "mono-pre", textContent: JSON.stringify(a.payload || {}, null, 2) }),
-          ]),
-        ),
+        actions.length > 0
+          ? actions.map((a, i) =>
+              el("div", { className: "step-trace-row" }, [
+                el("div", { className: "between" }, [
+                  el("span", { className: "bold", textContent: `#${i + 1} ${a.capability}` }),
+                  el("span", { className: `tag ${a.level === "L2" ? "tag-warn" : ""}`, textContent: a.level }),
+                ]),
+                el("pre", { className: "mono-pre", textContent: JSON.stringify(a.rawPayload ?? a.payload ?? {}, null, 2) }),
+              ]),
+            )
+          : [el("div", { className: "muted", textContent: "이번 Dry-Run에서 실행 예정인 도구 호출이 없습니다." })],
       ]),
     ],
   });
@@ -912,13 +1282,17 @@ export function renderUndoLearnedModal() {
                 el("button", {
                   type: "button",
                   className: "btn btn-danger btn-sm",
-                  textContent: "이 학습 철회하기",
-                  onClick: () => runSafe(async () => {
-                    await api("/api/memory/withdraw", { method: "POST", body: { id: mem.id, reason: "직전 자동 학습 되돌리기" } });
-                    closeModal();
-                    showToast("직전 자동 학습 규칙을 철회했습니다.");
-                    await refreshAll(true);
-                  }),
+                  disabled: state.busyActions.has(`undo-learned:${mem.id}`),
+                  textContent: state.busyActions.has(`undo-learned:${mem.id}`) ? "철회 중..." : "이 학습 철회하기",
+                  onClick: () =>
+                    withBusy(`undo-learned:${mem.id}`, () =>
+                      runSafe(async () => {
+                        await api("/api/memory/withdraw", { method: "POST", body: { id: mem.id, reason: "직전 자동 학습 되돌리기" } });
+                        closeModal();
+                        showToast("직전 자동 학습 규칙을 철회했습니다.");
+                        await refreshAll(true);
+                      }),
+                    ),
                 }),
                 el("button", { type: "button", className: "btn btn-sm", textContent: "유지", onClick: closeModal }),
               ]),
@@ -929,25 +1303,85 @@ export function renderUndoLearnedModal() {
   });
 }
 
+export function renderConfirmModal() {
+  const cfg = state.confirmAction;
+  if (!cfg) return null;
+  const busy = state.busyActions.has("confirm-modal");
+  return renderModalShell({
+    ariaLabel: cfg.title || "확인",
+    sizeClass: "modal-1col",
+    children: [
+      el("div", { className: "modal-body" }, [
+        el("div", { className: "modal-head" }, [
+          el("span", { className: "bold", textContent: cfg.title || "작업 확인" }),
+          el("button", { type: "button", className: "btn btn-sm", disabled: busy, textContent: "취소", onClick: closeModal }),
+        ]),
+        el("p", { className: "muted", textContent: cfg.message || "" }),
+        el("div", { className: "row" }, [
+          el("button", {
+            id: "confirmModalOkBtn",
+            type: "button",
+            className: `btn btn-sm ${cfg.danger ? "btn-danger" : "btn-primary"}`,
+            disabled: busy,
+            textContent: busy ? "처리 중..." : cfg.confirmLabel || "확인",
+            onClick: () =>
+              withBusy("confirm-modal", async () => {
+                const fn = cfg.onConfirm;
+                try {
+                  if (typeof fn === "function") await fn();
+                } finally {
+                  if (state.activeModal === "confirm" && state.confirmAction === cfg) {
+                    closeModal({ force: true });
+                  }
+                }
+              }),
+          }),
+          el("button", { type: "button", className: "btn btn-sm", disabled: busy, textContent: "닫기", onClick: closeModal }),
+        ]),
+      ]),
+    ],
+  });
+}
+
 export function renderLoginScreen() {
   let pass = "";
   const errNode = el("p", { className: "error-text", hidden: true });
+  const isTokenMode = state.loginMode === "token";
+  const submitBtn = el("button", { type: "submit", className: "btn btn-primary", textContent: "접속하기" });
 
   return el("div", { className: "backdrop" }, [
     el("form", {
       className: "login-card",
       onSubmit: async (e) => {
         e.preventDefault();
+        if (state.activeLoginToken || state.busyActions.has("auth:login")) return;
+        const loginToken = Symbol("auth:login");
+        state.activeLoginToken = loginToken;
+        state.busyActions.add("auth:login");
+        submitBtn.disabled = true;
+        submitBtn.textContent = "접속 중...";
+        errNode.hidden = true;
+        const submitGen = state.authGen;
+        const ctrl = new AbortController();
+        state.authAbortControllers.add(ctrl);
         try {
-          const directAuth = makeDirectAuthHeader(state.loginUser, pass);
+          const directAuth = makeDirectAuthHeader(state.loginUser, pass, state.loginMode);
           const loginResp = await fetch("/api/auth/login", {
             method: "POST",
             credentials: "same-origin",
+            signal: ctrl.signal,
             headers: { Authorization: directAuth, "Content-Type": "application/json" },
             body: JSON.stringify({ remember: Boolean(state.rememberLogin) }),
           });
-          if (!loginResp.ok) throw new Error("아이디 또는 비밀번호/토큰이 올바르지 않습니다.");
-          const { sessionToken } = await loginResp.json();
+          if (submitGen !== state.authGen || ctrl.signal.aborted) return;
+          if (!loginResp.ok) {
+            const errJson = await loginResp.json().catch(() => ({}));
+            if (submitGen !== state.authGen || ctrl.signal.aborted) return;
+            throw new Error(errJson.error || "아이디 또는 비밀번호/토큰이 올바르지 않습니다.");
+          }
+          const data = await loginResp.json();
+          if (submitGen !== state.authGen || ctrl.signal.aborted) return;
+          const sessionToken = data?.sessionToken;
           if (sessionToken) {
             try {
               sessionStorage.setItem(KEYS.SESSION, sessionToken);
@@ -964,39 +1398,97 @@ export function renderLoginScreen() {
             }
             state.authHeader = "";
           }
+          state.authGen += 1;
+          const loginEpoch = state.authGen;
+          state.logoutWarning = null;
+          state.pendingLogoutRetryAuth = "";
+          state.pendingLogoutRetryToken = "";
           state.authRequired = false;
           await refreshAll(true);
+          if (state.authRequired || loginEpoch !== state.authGen) return;
           startSseHook();
         } catch (err) {
+          if (submitGen !== state.authGen || ctrl.signal.aborted || err?.name === "AbortError") return;
           errNode.textContent = err.message;
           errNode.hidden = false;
+        } finally {
+          state.authAbortControllers.delete(ctrl);
+          if (state.activeLoginToken === loginToken) {
+            state.activeLoginToken = null;
+            state.busyActions.delete("auth:login");
+          }
+          if (!state.activeLoginToken) {
+            submitBtn.disabled = false;
+            submitBtn.textContent = "접속하기";
+          }
         }
       },
     }, [
       el("h2", { className: "page-title", textContent: "MyBee 로그인" }),
       el("p", { className: "muted", textContent: "실행 권한과 결재함을 보호하기 위해 인증이 필요합니다." }),
-      el("label", { className: "col-tight" }, [
-        el("span", { className: "section-label", textContent: "사용자 (기본: admin)" }),
-        el("input", {
-          type: "text",
-          className: "input",
-          value: state.loginUser,
-          autocomplete: "username",
-          onKeydown: (e) => {
-            if (isImeEvent(e) && e.key === "Enter") e.preventDefault();
+      state.logoutWarning
+        ? el("div", { id: "logoutWarningBanner", className: "boot-error-banner", role: "alert" }, [
+            el("span", { textContent: state.logoutWarning }),
+            el("button", {
+              id: "retryLogoutBtn",
+              type: "button",
+              className: "btn btn-sm",
+              textContent: "로그아웃 재시도",
+              onClick: () => handleLogout(state.pendingLogoutRetryAuth, state.pendingLogoutRetryToken),
+            }),
+          ])
+        : null,
+      el("div", { className: "seg", role: "tablist", "aria-label": "로그인 인증 방식" }, [
+        el("button", {
+          id: "loginModePasswordBtn",
+          type: "button",
+          role: "tab",
+          "aria-selected": String(!isTokenMode),
+          className: `seg-btn ${!isTokenMode ? "is-active" : ""}`,
+          textContent: "비밀번호",
+          onClick: () => {
+            state.loginMode = "password";
+            triggerRender();
           },
-          onInput: (e) => {
-            state.loginUser = e.target.value;
+        }),
+        el("button", {
+          id: "loginModeTokenBtn",
+          type: "button",
+          role: "tab",
+          "aria-selected": String(isTokenMode),
+          className: `seg-btn ${isTokenMode ? "is-active" : ""}`,
+          textContent: "API 토큰",
+          onClick: () => {
+            state.loginMode = "token";
+            triggerRender();
           },
         }),
       ]),
+      !isTokenMode
+        ? el("label", { className: "col-tight" }, [
+            el("span", { className: "section-label", textContent: "사용자 (기본: admin)" }),
+            el("input", {
+              type: "text",
+              className: "input",
+              value: state.loginUser,
+              autocomplete: "username",
+              onKeydown: (e) => {
+                if (isImeEvent(e) && e.key === "Enter") e.preventDefault();
+              },
+              onInput: (e) => {
+                state.loginUser = e.target.value;
+              },
+            }),
+          ])
+        : null,
       el("label", { className: "col-tight" }, [
-        el("span", { className: "section-label", textContent: "비밀번호 또는 API 토큰" }),
+        el("span", { className: "section-label", textContent: isTokenMode ? "MYBEE_API_TOKEN (Bearer 토큰)" : "비밀번호" }),
         el("input", {
           type: "password",
           className: "input",
           required: true,
           autocomplete: "current-password",
+          placeholder: isTokenMode ? "API 토큰을 입력하세요" : "비밀번호를 입력하세요",
           onInput: (e) => {
             pass = e.target.value;
           },
@@ -1014,7 +1506,7 @@ export function renderLoginScreen() {
         el("span", { textContent: "이 기기 로그인 유지 (14일 HttpOnly 쿠키)" }),
       ]),
       errNode,
-      el("button", { type: "submit", className: "btn btn-primary", textContent: "접속하기" }),
+      submitBtn,
     ]),
   ]);
 }

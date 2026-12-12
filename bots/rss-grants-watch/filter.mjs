@@ -1,8 +1,12 @@
 import crypto from "node:crypto";
-import dns from "node:dns/promises";
 import fs from "node:fs";
-import net from "node:net";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+const webWatchUrl = process.env.MYBEE_WEB_WATCH_MODULE
+  ? pathToFileURL(process.env.MYBEE_WEB_WATCH_MODULE).href
+  : "../../src/capabilities/web-watch.mjs";
+const { safeFetchPublicText } = await import(webWatchUrl);
 
 const feedUrls = String(process.env.MYBEE_FILTER_FEED_URLS || process.env.AGENT_KERNEL_FILTER_FEED_URLS || "")
   .split(",")
@@ -14,6 +18,7 @@ if (feedUrls.length === 0) {
   process.exit(0);
 }
 
+const isDryRun = process.env.MYBEE_FILTER_DRY_RUN === "1";
 const dataDir = process.env.MYBEE_DATA_DIR || process.env.AGENT_KERNEL_DATA_DIR || "";
 const stateDir = dataDir ? path.join(dataDir, "state") : "";
 const stateFile = stateDir
@@ -33,22 +38,13 @@ const nextSeen = { ...(prev.seenHashes || {}) };
 
 for (const rawUrl of feedUrls.slice(0, 6)) {
   try {
-    await assertSafePublicUrl(rawUrl);
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 7000);
-    const resp = await fetch(rawUrl, {
-      redirect: "error",
-      headers: { "User-Agent": "mybee-filter/0.2" },
-      signal: controller.signal,
-    });
-    clearTimeout(timer);
-    if (!resp.ok) continue;
-    const xml = (await resp.text()).slice(0, 256 * 1024);
+    const res = await safeFetchPublicText(rawUrl);
+    if (!res || res.status < 200 || res.status >= 400) continue;
+    const xml = String(res.body || "").slice(0, 256 * 1024);
     for (const item of extractFeedItems(xml)) {
       const h = crypto.createHash("sha256").update(`${item.title}|${item.link}`).digest("hex").slice(0, 20);
-      nextSeen[h] = new Date().toISOString();
       if (!prev.seenHashes?.[h]) {
-        freshItems.push({ source: rawUrl, title: item.title, link: item.link });
+        freshItems.push({ hash: h, source: rawUrl, title: item.title, link: item.link });
       }
     }
   } catch {
@@ -56,85 +52,36 @@ for (const rawUrl of feedUrls.slice(0, 6)) {
   }
 }
 
-if (stateDir && stateFile) {
+const emitted = freshItems.slice(0, 12);
+const stagedStatePath = process.env.MYBEE_FILTER_STAGED_STATE || "";
+const stagedStateGen = Number(process.env.MYBEE_FILTER_STATE_GEN || 0);
+if (!isDryRun && stateDir && stateFile && emitted.length > 0) {
+  const nowIso = new Date().toISOString();
+  for (const item of emitted) {
+    nextSeen[item.hash] = nowIso;
+  }
   fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
   const trimmedEntries = Object.entries(nextSeen).slice(-500);
-  fs.writeFileSync(stateFile, JSON.stringify({ seenHashes: Object.fromEntries(trimmedEntries) }), { mode: 0o600 });
+  const content = JSON.stringify({ seenHashes: Object.fromEntries(trimmedEntries) });
+  if (stagedStatePath) {
+    const payloadObj =
+      Number.isInteger(stagedStateGen) && stagedStateGen >= 1
+        ? { targetFile: stateFile, content, gen: stagedStateGen }
+        : { targetFile: stateFile, content };
+    fs.writeFileSync(stagedStatePath, JSON.stringify(payloadObj), { mode: 0o600 });
+  } else {
+    fs.writeFileSync(stateFile, content, { mode: 0o600 });
+  }
 }
 
-if (freshItems.length === 0) {
+if (emitted.length === 0) {
   console.log("NO_REPLY");
 } else {
-  console.log(JSON.stringify({ newItemsCount: freshItems.length, items: freshItems.slice(0, 12) }));
-}
-
-async function assertSafePublicUrl(rawUrl) {
-  const u = new URL(rawUrl);
-  if (u.protocol !== "https:" && u.protocol !== "http:") throw new Error("Unsupported scheme");
-  if (u.username || u.password) throw new Error("Credentials forbidden");
-  const host = u.hostname.replace(/^\[|\]$/g, "").toLowerCase();
-  if (!host || host === "localhost" || host.endsWith(".local") || host.endsWith(".internal")) {
-    throw new Error("Blocked internal hostname");
-  }
-  if (net.isIP(host) !== 0) {
-    if (isDisallowedIp(host)) throw new Error("Blocked non-public IP");
-    return;
-  }
-  const recs = await dns.lookup(host, { all: true, verbatim: true });
-  if (!recs.length || recs.some((r) => !r.address || isDisallowedIp(r.address))) {
-    throw new Error("Blocked DNS target");
-  }
-}
-
-function isDisallowedIp(ip) {
-  const s = String(ip).trim().toLowerCase().split("%")[0];
-  if (s.startsWith("::ffff:")) {
-    const v4 = s.slice(7);
-    if (net.isIPv4(v4)) return isDisallowedV4(v4);
-    const hex = v4.split(":");
-    if (hex.length === 2) {
-      const hi = parseInt(hex[0], 16);
-      const lo = parseInt(hex[1], 16);
-      if (!Number.isNaN(hi) && !Number.isNaN(lo)) {
-        return isDisallowedV4(`${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`);
-      }
-    }
-    return true;
-  }
-  if (net.isIPv4(s)) return isDisallowedV4(s);
-  if (net.isIPv6(s)) {
-    return (
-      s === "::" ||
-      s === "::1" ||
-      s.startsWith("fc") ||
-      s.startsWith("fd") ||
-      s.startsWith("fe8") ||
-      s.startsWith("fe9") ||
-      s.startsWith("fea") ||
-      s.startsWith("feb") ||
-      s.startsWith("64:ff9b:") ||
-      s.startsWith("2001:db8:") ||
-      s.startsWith("2002:") ||
-      s === "2001::" ||
-      s.startsWith("2001:0:")
-    );
-  }
-  return true;
-}
-
-function isDisallowedV4(ip) {
-  const p = ip.split(".").map(Number);
-  if (p.length !== 4 || p.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
-  const [a, b] = p;
-  return (
-    a === 0 ||
-    a === 10 ||
-    a === 127 ||
-    (a === 100 && b >= 64 && b <= 127) ||
-    (a === 169 && b === 254) ||
-    (a === 172 && b >= 16 && b <= 31) ||
-    (a === 192 && b === 168) ||
-    a >= 224
+  console.log(
+    JSON.stringify({
+      newItemsCount: freshItems.length,
+      items: emitted.map(({ source, title, link }) => ({ source, title, link })),
+    }),
   );
 }
 

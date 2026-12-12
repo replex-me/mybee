@@ -329,10 +329,12 @@ test("Agent candidate memory quarantine blocks prompt poisoning until human adop
     const corrected = app.gma.correct({ id: learned.id, text: "암호화 첨부 메일 제목 표준화" });
     await app.gma.flushSync();
     assert.equal(remoteCalls.some((c) => c.name === "memory_correct" && c.args.id === learned.remoteId), true);
+    const syncedCorrected = app.gma.getMemory(corrected.id);
+    assert.equal(syncedCorrected.remoteId, learned.remoteId);
 
     app.gma.withdraw(corrected.id, "더 이상 필요 없음");
     await app.gma.flushSync();
-    assert.equal(remoteCalls.some((c) => c.name === "memory_delete" && c.args.id === corrected.remoteId), true);
+    assert.equal(remoteCalls.some((c) => c.name === "memory_delete" && c.args.id === syncedCorrected.remoteId), true);
 
     // Test human adoption of clean candidate + local fallback when gma-hub goes down
     const goodCand = app.gma.proposeCandidate({

@@ -15,18 +15,23 @@ import {
   handleSubmitCommand,
   isDraftModified,
   isImeEvent,
+  loadMoreInbox,
+  navigateTo,
   openCmdkModal,
+  openConfirmModal,
   openModal,
   openSettingsModal,
   openWorkspaceForTicket,
   refreshAll,
   reloadMemories,
+  restoreTicketDraft,
   runSafe,
   showToast,
   state,
   triggerRender,
   validateSafeExternalUrl,
   validateSafeHttpsUrl,
+  withBusy,
 } from "/state.js";
 
 function renderFoldDetails(foldKey, defaultOpen, summaryText, children) {
@@ -137,11 +142,16 @@ export function renderHomeView() {
             const sourceTag = ticket.externalBotId
               ? ticket.externalBotLabel || ticket.externalBotName || ticket.externalBotId
               : ticket.botId;
-            const statusTag = highRisk
-              ? el("span", { className: "tag tag-danger", textContent: "위험 확인 필요" })
-              : ticket.status === "countdown"
-                ? el("span", { className: "tag tag-warn", textContent: "유예 중" })
-                : null;
+            const statusTag =
+              ticket.status === "executing"
+                ? el("span", { className: "tag tag-info", textContent: "실행 중…" })
+                : highRisk
+                  ? el("span", { className: "tag tag-danger", textContent: "위험 확인 필요" })
+                  : ticket.status === "countdown"
+                    ? el("span", { className: "tag tag-warn", textContent: "유예 중" })
+                    : ticket.editedPayload
+                      ? el("span", { className: "tag tag-info", textContent: "수정됨" })
+                      : null;
             return el(
               "button",
               {
@@ -187,7 +197,7 @@ export function renderHomeView() {
                 className: "btn btn-sm",
                 textContent: `오늘 배운 기준 후보 ${counts.memoriesCandidate}건 확인하기 →`,
                 onClick: () => {
-                  state.view = "memory";
+                  navigateTo("memory");
                   state.memoryFilter.state = "candidate";
                   state.memoryFilter.offset = 0;
                   reloadMemories();
@@ -250,7 +260,7 @@ export function renderHomeView() {
     className: "prompt-card",
     onSubmit: (e) => {
       e.preventDefault();
-      handleSubmitCommand({ instruction: state.homePrompt, botId: state.homeBotId, dryRun: state.homeDryRun });
+      handleSubmitCommand({ instruction: state.homePrompt, botId: state.homeBotId, dryRun: state.homeDryRun, fromHome: true });
     },
   }, [
     el("textarea", {
@@ -332,6 +342,22 @@ export function renderHomeView() {
         }),
       ]),
       listNode,
+      inboxTotal > state.inbox.length
+        ? el("div", { className: "mem-more-bar" }, [
+            el("span", {
+              className: "muted tabular",
+              textContent: `표시 중 ${state.inbox.length} / 전체 ${inboxTotal}건`,
+            }),
+            el("button", {
+              id: "inboxLoadMoreBtn",
+              type: "button",
+              className: "btn btn-sm",
+              disabled: state.busyActions.has("inbox-more"),
+              textContent: state.busyActions.has("inbox-more") ? "불러오는 중..." : "결재 더 보기 (+50)",
+              onClick: loadMoreInbox,
+            }),
+          ])
+        : null,
       promptCard,
       footer,
     ]),
@@ -362,9 +388,21 @@ export function renderWorkspaceView() {
   }
 
   const title = displayTicket?.title || run?.summary || run?.botId || "작업 상세";
-  const botId = displayTicket?.externalBotId
+  const localBots = state.botsData.bots || [];
+  const rawBotId = String(displayTicket?.botId || run?.botId || "");
+  const isKnownLocalBot = Boolean(rawBotId && localBots.some((b) => b.id === rawBotId));
+  const isExtContext = Boolean(
+    displayTicket?.externalBotId ||
+      run?.sourceExternalBotId ||
+      (!isKnownLocalBot && rawBotId.startsWith("ext-")),
+  );
+  const sourceTagLabel = displayTicket?.externalBotId
     ? displayTicket.externalBotLabel || displayTicket.externalBotName || displayTicket.externalBotId
-    : displayTicket?.botId || run?.botId || state.homeBotId;
+    : rawBotId || state.homeBotId;
+  const followUpBotId =
+    !isExtContext && rawBotId
+      ? rawBotId
+      : state.homeBotId || localBots.find((b) => b.enabled && !b.killed)?.id || localBots[0]?.id || "";
   const taintedList = run?.taintedSources || displayTicket?.evidenceRefs || [];
   const recalledList = (run?.recalledMemories?.length ? run.recalledMemories : displayTicket?.recalledMemories) || [];
   const stepsList = run?.steps || [];
@@ -377,12 +415,14 @@ export function renderWorkspaceView() {
       onClick: goHome,
     }, [icon("arrowLeft", 15), el("span", { textContent: "홈" })]),
     el("span", { className: "ws-title flex-1", textContent: title }),
-    el("span", { className: "tag", textContent: botId || "-" }),
+    el("span", { className: "tag", textContent: sourceTagLabel || "-" }),
   ]);
 
-  const mobTabs = el("div", { className: "mob-ws-tabs" }, [
+  const mobTabs = el("div", { className: "mob-ws-tabs", role: "tablist", "aria-label": "작업 상세 보기 전환" }, [
     el("button", {
       type: "button",
+      role: "tab",
+      "aria-selected": String(state.mobWsTab === "chat"),
       className: `utab ${state.mobWsTab === "chat" ? "is-active" : ""}`,
       textContent: "대화 · 근거 과정",
       onClick: () => {
@@ -392,6 +432,8 @@ export function renderWorkspaceView() {
     }),
     el("button", {
       type: "button",
+      role: "tab",
+      "aria-selected": String(state.mobWsTab === "canvas"),
       className: `utab ${state.mobWsTab === "canvas" ? "is-active" : ""}`,
       textContent: displayTicket ? "결재 · 편집 화면" : "실행 결과",
       onClick: () => {
@@ -412,7 +454,7 @@ export function renderWorkspaceView() {
         el("span", { className: "ws-title", textContent: title }),
       ]),
       el("div", { className: "row" }, [
-        botId ? el("span", { className: "tag", textContent: botId }) : null,
+        sourceTagLabel ? el("span", { className: `tag ${isExtContext ? "tag-info" : ""}`, textContent: sourceTagLabel }) : null,
         run?.cliUsed ? el("span", { className: "tag tag-info", textContent: run.cliUsed }) : null,
       ]),
     ]),
@@ -435,7 +477,10 @@ export function renderWorkspaceView() {
               el("span", { className: "msg-time", textContent: fmtIsoShort(run.startedAt) }),
               run.dryRun ? el("span", { className: "tag tag-info", textContent: "Dry-Run" }) : null,
             ]),
-            el("div", { className: "msg-body", textContent: run.summary || `상태: ${run.status}` }),
+            el("div", {
+              className: "msg-body",
+              textContent: run.summary || `상태: ${run.status === "deferred" ? "보류됨(상태 저장 대기)" : run.status}`,
+            }),
             run.error ? el("div", { className: "error-text", textContent: `오류: ${run.error}` }) : null,
           ])
         : null,
@@ -511,7 +556,7 @@ export function renderWorkspaceView() {
       className: "ws-composer-wrap",
       onSubmit: (e) => {
         e.preventDefault();
-        handleSubmitCommand({ instruction: state.followUpText, botId, dryRun: false });
+        handleSubmitCommand({ instruction: state.followUpText, botId: followUpBotId, dryRun: false, fromHome: false });
       },
     }, [
       el("div", { className: "ws-composer-box" }, [
@@ -520,7 +565,9 @@ export function renderWorkspaceView() {
             type: "text",
             className: "ws-composer-input",
             "aria-label": "후속 지시 입력",
-            placeholder: `${botId || "봇"}에게 후속 지시 보내기...`,
+            placeholder: isExtContext
+              ? `로컬 봇(${followUpBotId || "선택"})에게 후속 지시 보내기...`
+              : `${followUpBotId || "봇"}에게 후속 지시 보내기...`,
             value: state.followUpText,
             onKeydown: (e) => {
               if (e.key === "Enter" && isImeEvent(e)) e.preventDefault();
@@ -627,15 +674,30 @@ function renderTicketCanvasCard(ticket) {
 
   parts.push(dirtyBadge);
 
-  if (ticket.status === "countdown") {
+  const isApproving = state.busyActions.has(`ticket-approve:${ticket.id}`);
+  const isRejecting = state.busyActions.has(`ticket-reject:${ticket.id}`);
+  const isCancelling = state.busyActions.has(`ticket-cancel:${ticket.id}`);
+  const isBusy = isApproving || isRejecting || isCancelling;
+  const cdMs = state.overview?.countdownMs ?? 5000;
+  const cdSecLabel = cdMs > 0 ? `${Math.round(cdMs / 1000)}초 유예 후 승인` : "즉시 승인";
+  const isHandoffCap = ticket.capability === "browser.paseo_handoff" || ticket.capability === "handoff.app_action";
+
+  if (ticket.status === "executing") {
+    parts.push(
+      el("div", { className: "safe-attach" }, [
+        icon("refresh", 15),
+        el("span", { textContent: "승인된 작업을 안전하게 실행 중입니다. 완료될 때까지 잠시만 기다려 주세요." }),
+      ]),
+    );
+  } else if (ticket.status === "countdown") {
     const untilMs = new Date(ticket.countdownUntil || Date.now()).getTime();
     const textNode = el("strong", { textContent: "" });
     const svgHolder = el("div");
-    state.liveCountdownNodes.push({ ticketId: ticket.id, version: ticket.version || 1, textNode, svgHolder, untilMs, durationMs: 5000, summary: ticket.summary });
+    state.liveCountdownNodes.push({ ticketId: ticket.id, version: ticket.version || 1, textNode, svgHolder, untilMs, durationMs: cdMs || 5000, summary: ticket.summary });
     parts.push(
       el("div", { className: "grace-bar" }, [
         el("div", { className: "between" }, [
-          el("span", { className: "bold", textContent: "5초 실행 유예 카운트다운 진행 중" }),
+          el("span", { className: "bold", textContent: `${cdMs > 0 ? `${Math.round(cdMs / 1000)}초 ` : ""}실행 유예 카운트다운 진행 중` }),
           textNode,
         ]),
         svgHolder,
@@ -643,8 +705,9 @@ function renderTicketCanvasCard(ticket) {
           el("button", {
             type: "button",
             className: "btn btn-danger btn-sm",
-            textContent: "지금 취소하고 수정으로 돌아가기 (Esc)",
-            onClick: () => handleCancelCountdown(ticket.id),
+            disabled: isCancelling,
+            textContent: isCancelling ? "취소 중..." : "지금 취소하고 수정으로 돌아가기 (Esc)",
+            onClick: () => handleCancelCountdown(ticket.id, ticket.version),
           }),
         ]),
       ]),
@@ -656,6 +719,7 @@ function renderTicketCanvasCard(ticket) {
         el("input", {
           type: "text",
           className: "input",
+          disabled: isBusy,
           "aria-label": "승인 및 교정 메모",
           placeholder: "선택: 승인/교정 메모 (다음 판단 시 GMA 규칙에 함께 반영됩니다)",
           value: state.approveNoteMap.get(ticket.id) || "",
@@ -671,21 +735,34 @@ function renderTicketCanvasCard(ticket) {
             el("button", {
               type: "button",
               className: "btn btn-primary btn-cta-main",
-              textContent:
-                ticket.capability === "browser.paseo_handoff"
+              disabled: isBusy,
+              textContent: isBusy
+                ? "처리 중..."
+                : ticket.capability === "browser.paseo_handoff"
                   ? "직접 확인 완료 · 인계 승인"
                   : ticket.capability === "handoff.app_action"
                     ? "외부 앱 처리 완료 확인"
-                    : "5초 유예 후 승인",
-              onClick: () =>
-                handleApproveTicket(
-                  ticket,
-                  ticket.capability === "browser.paseo_handoff" || ticket.capability === "handoff.app_action" ? 0 : 5000,
-                ),
+                    : cdSecLabel,
+              onClick: () => {
+                const targetDelay = isHandoffCap ? 0 : cdMs;
+                if (ticket.capability === "files.delete") {
+                  const targetPath = getDraftForTicket(ticket)?.path || ticket.rawPayload?.path || "";
+                  openConfirmModal({
+                    title: "파일 영구 삭제 승인",
+                    message: `파일 '${targetPath}'을(를) 영구 삭제할까요? 삭제 후 L1 되돌리기가 불가능합니다.`,
+                    confirmLabel: "영구 삭제 승인",
+                    danger: true,
+                    onConfirm: () => handleApproveTicket(ticket, targetDelay),
+                  });
+                  return;
+                }
+                handleApproveTicket(ticket, targetDelay);
+              },
             }),
             el("button", {
               type: "button",
               className: "btn btn-danger",
+              disabled: isBusy,
               textContent: rejectOpen ? "거절 입력 닫기" : "거절 (반례 저장)",
               onClick: () => {
                 state.rejectOpenMap.set(ticket.id, !rejectOpen);
@@ -700,6 +777,7 @@ function renderTicketCanvasCard(ticket) {
               el("input", {
                 type: "text",
                 className: "input",
+                disabled: isBusy,
                 "aria-label": "거절 사유 입력",
                 placeholder: "예: 외부 견적 메일에 미확정 할인율을 먼저 넣지 마세요",
                 value: state.rejectReasonMap.get(ticket.id) || "",
@@ -711,8 +789,9 @@ function renderTicketCanvasCard(ticket) {
                 el("button", {
                   type: "button",
                   className: "btn btn-danger btn-sm",
-                  textContent: "거절 확정 및 반례 저장",
-                  onClick: () => handleRejectTicket(ticket.id),
+                  disabled: isBusy,
+                  textContent: isBusy ? "처리 중..." : "거절 확정 및 반례 저장",
+                  onClick: () => handleRejectTicket(ticket.id, ticket.version),
                 }),
               ]),
             ])
@@ -756,9 +835,11 @@ function renderMailTicketBody(ticket, dirtyBadge, onDraftChange = null) {
   const readonly = ticket.status !== "pending";
 
   const tabBar = el("div", { className: "between" }, [
-    el("div", { className: "seg" }, [
+    el("div", { className: "seg", role: "tablist", "aria-label": "메일 검토 탭" }, [
       el("button", {
         type: "button",
+        role: "tab",
+        "aria-selected": String(activeTab === "safety"),
         className: `seg-btn ${activeTab === "safety" ? "is-active" : ""}`,
         textContent: "가려질 항목 · 위험 확인",
         onClick: () => {
@@ -768,6 +849,8 @@ function renderMailTicketBody(ticket, dirtyBadge, onDraftChange = null) {
       }),
       el("button", {
         type: "button",
+        role: "tab",
+        "aria-selected": String(activeTab === "edit"),
         className: `seg-btn ${activeTab === "edit" ? "is-active" : ""}`,
         textContent: "실제 발송 본문 편집",
         onClick: () => {
@@ -782,7 +865,8 @@ function renderMailTicketBody(ticket, dirtyBadge, onDraftChange = null) {
           className: "btn btn-ghost btn-sm",
           textContent: "원안 복원",
           onClick: () => {
-            state.editedDrafts.set(ticket.id, structuredClone(ticket.rawPayload));
+            restoreTicketDraft(ticket);
+            if (typeof onDraftChange === "function") onDraftChange();
             triggerRender();
           },
         })
@@ -879,6 +963,14 @@ function renderAppHandoffBody(ticket) {
       el("span", { className: "section-label", textContent: "전달할 지시문 전문" }),
       el("pre", { className: "mono-pre", textContent: payload.instruction || "" }),
     ]),
+    payload.url
+      ? el("div", { className: "browser-bar" }, [
+          el("span", { className: "browser-url", textContent: payload.url }),
+          safeHref
+            ? null
+            : el("span", { className: "tag tag-danger", textContent: "HTTPS URL만 허용됨" }),
+        ])
+      : null,
     el("div", { className: "between" }, [
       el("label", { className: "checkbox-inline" }, [
         el("input", {
@@ -960,6 +1052,21 @@ function renderCalendarTicketBody(ticket, dirtyBadge, onDraftChange = null) {
   const syncDirty = createSyncDirty(ticket, dirtyBadge, onDraftChange);
 
   return el("div", { className: "col" }, [
+    !readonly && isDraftModified(ticket)
+      ? el("div", { className: "between" }, [
+          el("span", { className: "muted", textContent: "일정 내용을 수정했습니다." }),
+          el("button", {
+            type: "button",
+            className: "btn btn-ghost btn-sm",
+            textContent: "원안 복원",
+            onClick: () => {
+              restoreTicketDraft(ticket);
+              if (typeof onDraftChange === "function") onDraftChange();
+              triggerRender();
+            },
+          }),
+        ])
+      : null,
     el("label", { className: "col-tight" }, [
       el("span", { className: "section-label", textContent: "일정 제목" }),
       el("input", {
@@ -1099,6 +1206,21 @@ function renderGenericTicketBody(ticket, dirtyBadge, onDraftChange = null) {
           el("span", { textContent: "삭제는 L1 되돌리기가 불가능합니다. 경로가 정확한지 확인 후 승인하세요." }),
         ])
       : null,
+    canEdit && isDraftModified(ticket)
+      ? el("div", { className: "between" }, [
+          el("span", { className: "muted", textContent: "인자를 수정했습니다." }),
+          el("button", {
+            type: "button",
+            className: "btn btn-ghost btn-sm",
+            textContent: "원안 복원",
+            onClick: () => {
+              restoreTicketDraft(ticket);
+              if (typeof onDraftChange === "function") onDraftChange();
+              triggerRender();
+            },
+          }),
+        ])
+      : null,
     canEdit
       ? el("div", { className: "col" }, entries.map(([k, v]) => renderEditableField(k, v)))
       : el(
@@ -1125,7 +1247,18 @@ function renderRunSummaryCanvas(run) {
   return el("div", { className: "canvas-card" }, [
     el("div", { className: "between" }, [
       el("span", { className: "bold", textContent: `실행 요약 (${run.botId})` }),
-      el("span", { className: `tag ${run.status === "failed" ? "tag-danger" : run.status === "filtered_noop" ? "" : "tag-ok"}`, textContent: run.status }),
+      el("span", {
+        className: `tag ${
+          run.status === "failed"
+            ? "tag-danger"
+            : run.status === "deferred"
+              ? "tag-warn"
+              : run.status === "filtered_noop"
+                ? ""
+                : "tag-ok"
+        }`,
+        textContent: run.status === "deferred" ? "보류됨(상태 저장 대기)" : run.status,
+      }),
     ]),
     el("div", { className: "kv-list" }, [
       el("div", { className: "kv-row" }, [el("div", { className: "kv-key", textContent: "요약" }), el("div", { className: "kv-val", textContent: run.summary || "-" })]),
@@ -1149,12 +1282,16 @@ function renderRunSummaryCanvas(run) {
                 : el("button", {
                     type: "button",
                     className: "btn btn-sm",
-                    textContent: "1클릭 되돌리기",
-                    onClick: () => runSafe(async () => {
-                      await api(`/api/undo/${encodeURIComponent(u.id)}`, { method: "POST", body: {} });
-                      showToast("L1 작업을 이전 상태로 되돌렸습니다.");
-                      await refreshAll(true);
-                    }, "되돌리기 오류"),
+                    disabled: state.busyActions.has(`undo:${u.id}`),
+                    textContent: state.busyActions.has(`undo:${u.id}`) ? "복원 중..." : "1클릭 되돌리기",
+                    onClick: () =>
+                      withBusy(`undo:${u.id}`, () =>
+                        runSafe(async () => {
+                          await api(`/api/undo/${encodeURIComponent(u.id)}`, { method: "POST", body: {} });
+                          showToast("L1 작업을 이전 상태로 되돌렸습니다.");
+                          await refreshAll(true);
+                        }, "되돌리기 오류"),
+                      ),
                   }),
             ]),
           ),

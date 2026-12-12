@@ -1,5 +1,5 @@
-import fs from "node:fs";
-import { readBoundedFileNoFollow, resolveConfinedPath, writeFileNoFollow } from "./files.mjs";
+import { httpError } from "../shared.mjs";
+import { getProtectedFileTargets, runConfinedFsHelperAsync } from "./files.mjs";
 import { normalizeSingleEmail } from "./mail.mjs";
 import {
   insertCalendarViaGws,
@@ -13,11 +13,7 @@ import {
  * @param {{ execFileFn?: Function, resolveBinFn?: Function }} [opts]
  */
 export function createCalendarCapabilities(opts = {}) {
-  const calPath = (ctx) =>
-    resolveConfinedPath(ctx.cfg.workspaceRoot, "inbox/calendar.json", {
-      mustExist: false,
-      excludedRoots: [ctx.cfg.botsDir],
-    });
+  const calExcludedRoots = (ctx) => getProtectedFileTargets(ctx.cfg);
 
   return [
     {
@@ -46,8 +42,20 @@ export function createCalendarCapabilities(opts = {}) {
             summary: `Google Calendar(gws) 일정 ${events.length}건 조회`,
           };
         }
-        const p = calPath(ctx);
-        const events = fs.lstatSync(p, { throwIfNoEntry: false }) ? JSON.parse(readBoundedFileNoFollow(p, 131072).text) : [];
+        let events = [];
+        try {
+          const h = await runConfinedFsHelperAsync({
+            op: "read_bounded",
+            rootDir: ctx.cfg.workspaceRoot,
+            excludedRoots: calExcludedRoots(ctx),
+            parts: ["inbox", "calendar.json"],
+            maxBytes: 262144,
+          });
+          const rawTxt = Buffer.from(h.base64 || "", "base64").toString("utf8");
+          events = rawTxt.trim() ? JSON.parse(rawTxt) : [];
+        } catch (err) {
+          if (!String(err?.message || "").includes("does not exist")) throw err;
+        }
         const filtered = input?.date
           ? events.filter((e) => String(e.start || "").startsWith(String(input.date)))
           : events;
@@ -76,6 +84,30 @@ export function createCalendarCapabilities(opts = {}) {
           attendees: { type: "array", items: { type: "string" }, description: "초대 참석자 목록" },
         },
       },
+      validate: (clean) => {
+        const checkIsoDate = (raw) => {
+          const str = String(raw || "").trim();
+          const m = str.match(/^(\d{4})-(\d{2})-(\d{2})(?:$|[T\s].*)$/);
+          if (!m) return Number.NaN;
+          const y = Number(m[1]);
+          const mo = Number(m[2]);
+          const d = Number(m[3]);
+          const checkDt = new Date(0);
+          checkDt.setUTCFullYear(y, mo - 1, d);
+          if (checkDt.getUTCFullYear() !== y || checkDt.getUTCMonth() + 1 !== mo || checkDt.getUTCDate() !== d) {
+            return Number.NaN;
+          }
+          return Date.parse(str);
+        };
+        const sMs = checkIsoDate(clean.start);
+        const eMs = checkIsoDate(clean.end);
+        if (!Number.isFinite(sMs) || !Number.isFinite(eMs)) {
+          throw httpError(400, "Calendar event 'start' and 'end' must be valid ISO date/time strings.");
+        }
+        if (eMs < sMs) {
+          throw httpError(400, "Calendar event 'end' must not be earlier than 'start'.");
+        }
+      },
       execute: async (input, ctx) => {
         const safeTitle = sanitizeHeaderSingleLine(input.title, "title");
         const safeStart = sanitizeHeaderSingleLine(input.start, "start");
@@ -99,9 +131,42 @@ export function createCalendarCapabilities(opts = {}) {
           remoteId = gwsRes.remoteId;
         }
 
-        const p = calPath(ctx);
-        const events = fs.lstatSync(p, { throwIfNoEntry: false }) ? JSON.parse(readBoundedFileNoFollow(p, 131072).text) : [];
-        const item = {
+        let mirrorWarning = null;
+        try {
+          const item = {
+            id: remoteId || `evt-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`,
+            title: safeTitle,
+            start: safeStart,
+            end: safeEnd,
+            attendees: safeAttendees,
+            deliveryMode,
+            remoteId,
+            createdAt: new Date().toISOString(),
+          };
+          await runConfinedFsHelperAsync(
+            {
+              op: "flock_json_update",
+              action: "calendar_append",
+              rootDir: ctx.cfg.workspaceRoot,
+              excludedRoots: calExcludedRoots(ctx),
+              parts: ["inbox", "calendar.json"],
+              eventItem: item,
+              maxBytes: 2097152,
+            },
+            { signal: ctx?.abortSignal },
+          );
+          return {
+            data: { created: true, deliveryMode, remoteId, event: item },
+            summary:
+              deliveryMode === "gws_cli"
+                ? `일정 등록 (gws_cli): ${item.title} (${item.start})`
+                : `일정 등록: ${item.title} (${item.start})`,
+          };
+        } catch (err) {
+          if (deliveryMode !== "gws_cli") throw err;
+          mirrorWarning = String(err?.message || err);
+        }
+        const fallbackItem = {
           id: remoteId || `evt-${Date.now()}`,
           title: safeTitle,
           start: safeStart,
@@ -111,14 +176,9 @@ export function createCalendarCapabilities(opts = {}) {
           remoteId,
           createdAt: new Date().toISOString(),
         };
-        events.push(item);
-        writeFileNoFollow(p, JSON.stringify(events, null, 2));
         return {
-          data: { created: true, deliveryMode, remoteId, event: item },
-          summary:
-            deliveryMode === "gws_cli"
-              ? `일정 등록 (gws_cli): ${item.title} (${item.start})`
-              : `일정 등록: ${item.title} (${item.start})`,
+          data: { created: true, deliveryMode, remoteId, event: fallbackItem, mirrorWarning },
+          summary: `일정 등록 (gws_cli): ${fallbackItem.title} (${fallbackItem.start})`,
         };
       },
     },

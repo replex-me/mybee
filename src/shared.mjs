@@ -51,6 +51,22 @@ export function httpError(statusCode, message) {
 }
 
 /**
+ * Check whether an OS process ID currently exists (`kill(pid, 0)`).
+ * @param {unknown} pid
+ * @returns {boolean}
+ */
+export function isPidAlive(pid) {
+  const num = Number(pid);
+  if (!Number.isInteger(num) || num <= 0) return false;
+  try {
+    process.kill(num, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+/**
  * Safely parse JSON returning `fallback` on empty input or syntax error.
  * @template T
  * @param {unknown} raw
